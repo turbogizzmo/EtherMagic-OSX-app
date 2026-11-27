@@ -101,6 +101,25 @@ the real dashboard is up.
 
 > **Firmware flashing & the bind address:** the master pulls firmware images from this host over HTTP, so the server must be reachable from the master's network. With the default localhost bind, firmware routes are refused with a clear message; start with `HOST=0.0.0.0 npm start` when you need to flash.
 
+## Direct powerline chip readings (optional)
+
+The adapters' Qualcomm chips know things the master's API doesn't expose: one
+device address behind each adapter, and how many data blocks each link loses.
+Reading them means sending HomePlug AV management frames, which needs root, so
+it is an opt-in, one-time setup:
+
+```bash
+git clone https://github.com/qca/open-plc-utils && make -C open-plc-utils/plc plcstat plctone plctool
+sudo sh tools/plc-helper/install.sh "$PWD/open-plc-utils"
+```
+
+That installs the three tools plus `tools/plc-helper/plc-query` into
+`/Library/EtherMagicPLC` (root-owned) and lets your account run that one
+wrapper through `sudo` without a password. The wrapper accepts only read-only
+queries — it cannot change settings, keys or firmware. Remove it with
+`sudo sh tools/plc-helper/uninstall.sh`. Set `PLC_HELPER=0` to keep the
+dashboard from using it. macOS only as written.
+
 ## History and events
 
 While the server is running and signed in to a master, it reads the link table

@@ -109,6 +109,53 @@ export interface Condition {
   } | null;
 }
 
+export interface LanDevice {
+  ip: string;
+  mac: string;
+  name?: string;
+  self?: boolean;
+  gateway?: boolean;
+}
+
+export interface LanData {
+  subnet: string | null;
+  devices: LanDevice[];
+}
+
+/** The user's note on what is plugged into an adapter, keyed by endpoint MAC. */
+export interface EndpointLabel {
+  note?: string;
+  deviceMac?: string;
+}
+export type Labels = Record<string, EndpointLabel>;
+
+export interface PlcCounters {
+  pass: number;
+  fail: number;
+  errPct: number;
+  recentErrPct?: number;
+}
+
+/** One powerline chip, as reported by the chips themselves (needs the read-only helper). */
+export interface PlcStation {
+  local: boolean;
+  role: string;
+  tei: number;
+  mac: string;
+  bridged?: string;
+  bridgedIsOwn?: boolean;
+  txMbps?: number;
+  rxMbps?: number;
+  chipset?: string;
+  firmware?: string;
+  tx?: PlcCounters;
+  rx?: PlcCounters;
+}
+
+export type PlcData =
+  | { available: false; reason: 'disabled' | 'not-installed' | 'not-permitted' | 'no-answer'; detail?: string }
+  | { available: true; iface: string; at: number; stations: PlcStation[] };
+
 export interface FwImage {
   product: string;
   version: string;
@@ -145,6 +192,10 @@ export const api = {
   setup: (ip: string, password: string) => req('POST', `/api/masters/${ip}/setup`, { password }),
   logout: (ip: string) => req('POST', `/api/masters/${ip}/logout`),
   info: (ip: string) => req<{ info: MasterInfo; raw: unknown; network?: InferredNetwork | null; condition?: Condition }>('GET', `/api/masters/${ip}/info`),
+  lan: (ip: string) => req<LanData>('GET', `/api/masters/${ip}/lan`),
+  plc: (ip: string) => req<PlcData>('GET', `/api/masters/${ip}/plc`),
+  labels: () => req<Labels>('GET', '/api/labels'),
+  setLabel: (mac: string, label: EndpointLabel) => req<{ ok: boolean; labels: Labels }>('PUT', `/api/endpoints/${mac}/label`, label),
   history: (ip: string, hours: number) => req<HistoryData>('GET', `/api/masters/${ip}/history?hours=${hours}`),
   events: (ip: string) => req<{ enabled: boolean; events: DashEvent[] }>('GET', `/api/masters/${ip}/events?limit=100`),
   setName: (ip: string, name: string) => req('POST', `/api/masters/${ip}/name`, { name }),

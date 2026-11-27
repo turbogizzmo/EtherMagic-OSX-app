@@ -1,0 +1,68 @@
+#!/bin/sh
+# EtherMagic dashboard powerline helper.
+#
+# Installed root-owned at /Library/EtherMagicPLC/plc-query and run through sudo
+# by the dashboard (which does not run as root). It can ONLY issue the read-only
+# HomePlug AV queries below; it cannot write settings, keys or firmware.
+#
+#   plc-query topology  <iface>                 network table (stations, rates, bridged address)
+#   plc-query stats     <iface> <chip> <peer>   link counters between a chip and one peer
+#   plc-query stats-all <iface> <chip>          link counters for all of a chip's traffic
+#   plc-query tone      <iface> <chip> <peer>   per-carrier signal-to-noise / bits per carrier
+#   plc-query version   <iface> <chip>          chipset and firmware revision
+#   plc-query attrs     <iface> <chip>          device attributes
+#
+# <chip> is a MAC address or the word "local"; <peer> is a MAC address.
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+D=/Library/EtherMagicPLC
+
+die() { echo "plc-query: $1" >&2; exit 64; }
+
+# exactly aa:bb:cc:dd:ee:ff, hex and colons only
+is_mac() {
+  [ "${#1}" -eq 17 ] || return 1
+  case "$1" in
+    *[!0-9A-Fa-f:]*) return 1 ;;
+    ??:??:??:??:??:??) return 0 ;;
+  esac
+  return 1
+}
+is_chip() { [ "$1" = local ] || is_mac "$1"; }
+# interface names like en0, eth1, bridge100: letters then digits, nothing else
+is_iface() {
+  [ "${#1}" -ge 2 ] && [ "${#1}" -le 12 ] || return 1
+  case "$1" in
+    *[!a-z0-9]*) return 1 ;;
+    [a-z]*[0-9]) return 0 ;;
+  esac
+  return 1
+}
+
+[ $# -ge 2 ] || die "usage: plc-query <query> <iface> [chip] [peer]"
+q=$1
+IF=$2
+is_iface "$IF" || die "bad interface name"
+
+case "$q" in
+  topology)
+    [ $# -eq 2 ] || die "topology takes only an interface"
+    exec "$D/plcstat" -t -e -i "$IF" local ;;
+  stats)
+    [ $# -eq 4 ] && is_chip "$3" && is_mac "$4" || die "stats needs <chip> <peer>"
+    exec "$D/plcstat" -d both -s CSMA-PEER -p "$4" -e -i "$IF" "$3" ;;
+  stats-all)
+    [ $# -eq 3 ] && is_chip "$3" || die "stats-all needs <chip>"
+    exec "$D/plcstat" -d both -s CSMA-ALL -e -i "$IF" "$3" ;;
+  tone)
+    [ $# -eq 4 ] && is_chip "$3" && is_mac "$4" || die "tone needs <chip> <peer>"
+    exec "$D/plctone" -s -e -i "$IF" "$3" "$4" ;;
+  version)
+    [ $# -eq 3 ] && is_chip "$3" || die "version needs <chip>"
+    exec "$D/plctool" -r -e -i "$IF" "$3" ;;
+  attrs)
+    [ $# -eq 3 ] && is_chip "$3" || die "attrs needs <chip>"
+    exec "$D/plctool" -a -e -i "$IF" "$3" ;;
+  *)
+    die "unknown query" ;;
+esac

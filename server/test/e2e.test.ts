@@ -72,7 +72,7 @@ before(async () => {
       env: {
         ...env, PORT: String(port), HOST: '127.0.0.1', CONTROL_PORT: String(simPort), DISCOVERY: '0',
         SESSIONS_FILE: path.join(tmp, 'sessions.json'), HISTORY_DIR: path.join(tmp, 'data'), HISTORY_INTERVAL_S: '15',
-        DASHBOARD_TOKEN: KEY,
+        DASHBOARD_TOKEN: KEY, PLC_HELPER: '0',
       },
       stdio: 'ignore',
     }),
@@ -153,6 +153,21 @@ test('dashboard access key login', async () => {
   const ok = await call('POST', '/api/login', { key: KEY });
   assert.equal(ok.status, 200);
   assert.match(ok.headers.get('set-cookie') ?? '', /em_dash=.*HttpOnly/);
+});
+
+test('network list and adapter labels', async () => {
+  const lan = await call('GET', `/api/masters/${IP}/lan`);
+  assert.equal(lan.status, 200);
+  assert.ok(Array.isArray(lan.json.devices));
+  assert.ok(lan.json.devices.some((d: any) => d.self));
+  const shed = await epByName('Shed AP');
+  const saved = await call('PUT', `/api/endpoints/${shed.mac}/label`, { note: 'Shed access point', deviceMac: 'aa:bb:cc:dd:ee:ff' });
+  assert.equal(saved.status, 200);
+  assert.deepEqual((await call('GET', '/api/labels')).json[shed.mac], { note: 'Shed access point', deviceMac: 'AA:BB:CC:DD:EE:FF' });
+  assert.equal((await call('PUT', `/api/endpoints/${shed.mac}/label`, { deviceMac: 'bad' })).status, 400);
+  assert.equal((await call('PUT', '/api/endpoints/not-a-mac/label', { note: 'x' })).status, 400);
+  // the chip helper is switched off for tests, so no real hardware is queried
+  assert.deepEqual((await call('GET', `/api/masters/${IP}/plc`)).json, { available: false, reason: 'disabled' });
 });
 
 test('history records readings for a signed-in master', { timeout: 40_000 }, async () => {

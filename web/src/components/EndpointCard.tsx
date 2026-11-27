@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { api, type Endpoint } from '../api';
+import { api, type Endpoint, type EndpointLabel, type Labels, type LanDevice } from '../api';
 import { useAction, type ConfirmOpts } from './ui';
 import { endpointNotes, fwStatus, FW_LABEL } from '../health';
 
@@ -42,6 +42,10 @@ export function EndpointCard({
   region,
   regionNote,
   latestFw,
+  label,
+  lanDevices,
+  onLabels,
+  detected,
 }: {
   ip: string;
   ep: Endpoint;
@@ -54,6 +58,12 @@ export function EndpointCard({
   regionNote: string;
   /** newest endpoint PLC firmware in the archive, for the up-to-date badge */
   latestFw?: string;
+  /** the user's note on what is plugged into this adapter */
+  label?: EndpointLabel;
+  lanDevices: LanDevice[];
+  onLabels: (l: Labels) => void;
+  /** MAC the adapter's own chip reports behind it, when the powerline helper is installed */
+  detected?: string;
 }) {
   const run = useAction();
   const [editing, setEditing] = useState(false);
@@ -70,6 +80,16 @@ export function EndpointCard({
   const rx = ep.linkRx ?? 0;
   const q = ep.linkQuality || (tx || rx ? 'Poor' : '');
   const pct = (v: number) => Math.min(100, Math.round((v / 600) * 100));
+  const [editingLabel, setEditingLabel] = useState(false);
+  const [noteDraft, setNoteDraft] = useState('');
+  const [macDraft, setMacDraft] = useState('');
+  // live address of the device the user linked to this adapter, if it's on the network right now
+  const linked = label?.deviceMac ? lanDevices.find((d) => d.mac === label.deviceMac) : undefined;
+  const saveLabel = async () => {
+    let saved: Labels | null = null;
+    const ok = await run(async () => { saved = (await api.setLabel(ep.mac, { note: noteDraft, deviceMac: macDraft })).labels; }, 'Saved');
+    if (ok && saved) { onLabels(saved); setEditingLabel(false); }
+  };
   const fw = fwStatus(ep.firmware, latestFw);
   const notes = endpointNotes(ep);
 
@@ -157,6 +177,40 @@ export function EndpointCard({
           </div>
           {ep.fwUpgrading && <div className="muted" style={{ fontSize: 11, marginTop: 4 }}>firmware upgrading…</div>}
         </div>
+      </div>
+
+      <div className="plugged">
+        <span className="k">Plugged in</span>
+        {editingLabel ? (
+          <span className="row" style={{ gap: 6 }}>
+            <input value={noteDraft} placeholder="e.g. Driveway camera" maxLength={80} onChange={(e) => setNoteDraft(e.target.value)} style={{ width: 200 }} autoFocus />
+            <select value={macDraft} onChange={(e) => setMacDraft(e.target.value)}>
+              <option value="">no device linked</option>
+              {macDraft && !lanDevices.some((d) => d.mac === macDraft) && <option value={macDraft}>{macDraft} (not on network now)</option>}
+              {lanDevices.filter((d) => !d.self).map((d) => (
+                <option key={d.mac} value={d.mac}>{d.ip} · {d.mac}{d.name ? ` · ${d.name}` : ''}</option>
+              ))}
+            </select>
+            <button className="sm primary" onClick={saveLabel}>Save</button>
+            <button className="sm ghost" onClick={() => setEditingLabel(false)}>Cancel</button>
+          </span>
+        ) : (
+          <>
+            {label?.note && <strong>{label.note}</strong>}
+            {label?.deviceMac && (
+              <span className="mono">
+                {linked ? `${linked.ip} · ` : ''}{label.deviceMac}{linked?.name ? ` · ${linked.name}` : ''}
+              </span>
+            )}
+            {label?.deviceMac && !linked && <span className="muted">not seen on the network right now</span>}
+            {!label?.deviceMac && detected && (() => {
+              const d = lanDevices.find((x) => x.mac === detected);
+              return <span className="mono">chip reports {d ? `${d.ip} · ` : ''}{detected}{d?.name ? ` · ${d.name}` : ''}</span>;
+            })()}
+            {!label && !detected && <span className="muted">not recorded — the adapter doesn't report it</span>}
+            <button className="sm ghost" onClick={() => { setNoteDraft(label?.note ?? ''); setMacDraft(label?.deviceMac ?? ''); setEditingLabel(true); }}>Edit</button>
+          </>
+        )}
       </div>
 
       <div className="ep-details">

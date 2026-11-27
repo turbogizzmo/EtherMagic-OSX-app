@@ -14,6 +14,9 @@ const { commandFailure, deviceRejected, authenticate } = await import('../src/co
 const { evaluate, keyMatches, sessionCookie, hostnameOf } = await import('../src/security.js');
 const { normalizeSlaveTable, normalizeInfo } = await import('../src/masters.js');
 const { diffEvents, snapshotFrom, HistoryStore } = await import('../src/history.js');
+const { parseArp } = await import('../src/network.js');
+const { LabelStore } = await import('../src/labels.js');
+const { parseTopology, parseLinkStats } = await import('../src/plc.js');
 
 // A reply captured from a real master (fw 1.22), trimmed to one endpoint.
 const REAL = {
@@ -153,4 +156,59 @@ test('history: readings are stored, bucketed, summarized and pruned', () => {
   fs.writeFileSync(path.join(dir, 'links-2020-01-01.jsonl'), '{}\n');
   again.prune();
   assert.equal(fs.existsSync(path.join(dir, 'links-2020-01-01.jsonl')), false);
+});
+
+test('ARP tables from macOS and Linux parse into ip/mac pairs', () => {
+  const mac = [
+    '? (10.0.2.1) at 0:1c:42:a:b:c on en0 ifscope [ethernet]',
+    '? (10.0.2.77) at (incomplete) on en0 ifscope [ethernet]',
+    '? (10.0.2.255) at ff:ff:ff:ff:ff:ff on en0 ifscope [ethernet]',
+    '? (224.0.0.251) at 1:0:5e:0:0:fb on en0 ifscope permanent [ethernet]',
+    'cam.lan (10.0.2.57) at 78:8a:20:11:22:33 on en0 ifscope [ethernet]',
+  ].join('\n');
+  assert.deepEqual(parseArp(mac), [
+    { ip: '10.0.2.1', mac: '00:1C:42:0A:0B:0C' },
+    { ip: '10.0.2.57', mac: '78:8A:20:11:22:33' },
+  ]);
+  const linux = '10.0.2.1 dev eth0 lladdr aa:bb:cc:dd:ee:ff REACHABLE\n10.0.2.9 dev eth0  FAILED';
+  assert.deepEqual(parseArp(linux), [{ ip: '10.0.2.1', mac: 'AA:BB:CC:DD:EE:FF' }]);
+});
+
+test('adapter labels are saved, validated, reloaded and cleared', () => {
+  const dir = fs.mkdtempSync(path.join(tmp, 'labels-'));
+  const store = new LabelStore(dir);
+  assert.equal(store.set('aa:00:00:00:00:01', { note: '  Driveway camera ', deviceMac: '78:8a:20:11:22:33' }), null);
+  assert.deepEqual(store.all(), { 'AA:00:00:00:00:01': { note: 'Driveway camera', deviceMac: '78:8A:20:11:22:33' } });
+  assert.equal(store.set('AA:00:00:00:00:01', { deviceMac: 'nonsense' }), 'invalid device MAC');
+  assert.deepEqual(new LabelStore(dir).all(), store.all());
+  store.set('AA:00:00:00:00:01', { note: '', deviceMac: '' });
+  assert.deepEqual(store.all(), {});
+});
+
+test('powerline chip topology and link counters parse (output captured from real QCA7500s)', () => {
+  const topo = [
+    ' P/L NET TEI ------ MAC ------ ------ BDA ------  TX  RX CHIPSET FIRMWARE',
+    ' LOC CCO 001 78:8A:20:00:C1:A3 02:00:00:A1:59:66 n/a n/a QCA7500 MAC-QCA7500-2.2.1.770-00-20160307-CS',
+    ' REM STA 002 78:8A:20:00:82:E2 02:00:00:C2:0D:DA 083 061 QCA7500 MAC-QCA7500-2.2.1.770-00-20160307-CS',
+    ' REM STA 003 78:8A:20:00:86:30 78:8A:20:00:86:31 124 201 QCA7500 MAC-QCA7500-2.2.1.770-00-20160307-CS',
+  ].join('\n');
+  const s = parseTopology(topo);
+  assert.equal(s.length, 3);
+  assert.deepEqual([s[0].local, s[0].role, s[0].txMbps], [true, 'CCO', undefined]);
+  assert.deepEqual([s[1].mac, s[1].bridged, s[1].bridgedIsOwn, s[1].txMbps, s[1].rxMbps], ['78:8A:20:00:82:E2', '02:00:00:C2:0D:DA', false, 83, 61]);
+  assert.equal(s[2].bridgedIsOwn, true);
+  assert.deepEqual(parseTopology('plcstat: Could not open bpf device'), []);
+  // replies heard twice (two queries overlapping) must not double the list
+  assert.equal(parseTopology(topo + '\n' + topo).length, 3);
+
+  const stats = [
+    '   DIR ----------- PBs PASS ----------- PBs FAIL PBs ERR ---------- MPDU ACKD ---------- MPDU FAIL',
+    '    TX                56111                17244  23.51%                 6555                    0                   28   0.00%',
+    '    RX                 6741                 2349  25.84%                 3036                    0   0.00%',
+    '',
+    '   PHY ----------- PBs PASS ----------- PBs FAIL PBs ERR ----------- BER PASS ----------- BER FAIL BER ERR',
+    ' 0  57                 1249                  233  15.72%               127597                51779  28.87%',
+  ].join('\n');
+  assert.deepEqual(parseLinkStats(stats), { tx: { pass: 56111, fail: 17244, errPct: 23.5 }, rx: { pass: 6741, fail: 2349, errPct: 25.8 } });
+  assert.deepEqual(parseLinkStats(''), {});
 });

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, type Device, type MasterInfo, type FwImage, type InferredNetwork, type Condition } from '../api';
+import { api, type Device, type MasterInfo, type FwImage, type InferredNetwork, type Condition, type LanData, type Labels, type PlcData } from '../api';
+import { PlcCard } from './Plc';
 import { HistoryCard, EventLog } from './History';
 import { useAction, Confirm, type ConfirmOpts } from './ui';
 import { EndpointCard, uptime } from './EndpointCard';
@@ -11,6 +12,9 @@ export function MasterPanel({ device }: { device: Device }) {
   const [raw, setRaw] = useState<unknown>(null);
   const [network, setNetwork] = useState<InferredNetwork | null>(null);
   const [condition, setCondition] = useState<Condition | null>(null);
+  const [lan, setLan] = useState<LanData | null>(null);
+  const [labels, setLabels] = useState<Labels>({});
+  const [plc, setPlc] = useState<PlcData | null>(null);
   const [password, setPassword] = useState('');
   const [authed, setAuthed] = useState(device.authed);
   const [loading, setLoading] = useState(false);
@@ -66,6 +70,29 @@ export function MasterPanel({ device }: { device: Device }) {
 
   useEffect(() => { api.firmware().then((r) => setFw(r.images)).catch(() => {}); }, []);
 
+  // addresses this computer knows (to show an IP beside a MAC) + "what's plugged in" labels
+  useEffect(() => {
+    if (!authed) return;
+    let live = true;
+    const load = () => {
+      api.lan(device.ip).then((d) => { if (live) setLan(d); }).catch(() => {});
+      api.labels().then((l) => { if (live) setLabels(l); }).catch(() => {});
+    };
+    load();
+    const t = setInterval(load, 60_000);
+    return () => { live = false; clearInterval(t); };
+  }, [authed, device.ip]);
+
+  // direct chip readings (every 30s; the server caches and no-ops without the helper)
+  useEffect(() => {
+    if (!authed) return;
+    let live = true;
+    const load = () => api.plc(device.ip).then((d) => { if (live) setPlc(d); }).catch(() => {});
+    load();
+    const t = setInterval(load, 30_000);
+    return () => { live = false; clearInterval(t); };
+  }, [authed, device.ip]);
+
   const login = async () => {
     setLoading(true);
     try {
@@ -80,7 +107,7 @@ export function MasterPanel({ device }: { device: Device }) {
   };
 
   const savePassword = async () => {
-    const ok = await run(() => api.setPassword(device.ip, pwDraft), 'Password changed — sign in with the new password');
+    const ok = await run(() => api.setPassword(device.ip, pwDraft), 'Password set — SSH is enabled on the master; sign in again to confirm');
     if (ok) {
       setSettingPw(false);
       setPwDraft('');
@@ -240,7 +267,7 @@ export function MasterPanel({ device }: { device: Device }) {
 
         <div className="row" style={{ marginTop: 16, gap: 8 }}>
           <button className="sm" onClick={() => { setNameDraft(info?.name || ''); setEditingName(true); }}>Rename</button>
-          <button className="sm" onClick={() => { setPwDraft(''); setSettingPw(true); }}>Set password</button>
+          <button className="sm" onClick={() => { setPwDraft(''); setSettingPw(true); }}>Shell access (SSH)</button>
           <button className="sm" onClick={() => run(() => api.locate(device.ip), 'Locate blink sent')}>Locate</button>
           <button className="sm" onClick={() => run(() => api.leds(device.ip, true), 'All endpoint LEDs on')}>LEDs on</button>
           <button className="sm" onClick={() => run(() => api.leds(device.ip, false), 'All endpoint LEDs off')}>LEDs off</button>
@@ -249,24 +276,46 @@ export function MasterPanel({ device }: { device: Device }) {
           <button className="sm danger" onClick={() => askConfirm({ title: 'Factory reset master?', body: 'Wipes all master configuration and unpairs endpoints.', warn: 'This cannot be undone and will drop the whole PLC network.', confirmWord: 'FACTORY', confirmLabel: 'Factory reset', danger: true }, () => api.factory(device.ip))}>Factory</button>
         </div>
 
-        {settingPw && (
+        {settingPw && (() => {
+          const sshOn = info?.hasPassword === true;
+          const sshOff = info?.hasPassword === false;
+          return (
           <div className="card" style={{ margin: '14px 0 0', background: 'var(--panel-2)' }}>
-            <div style={{ fontWeight: 600, marginBottom: 6 }}>Set a new master password</div>
-            <div className="muted" style={{ fontSize: 12, marginBottom: 10 }}>
-              Record this somewhere safe — it's the only credential for this master, and it can't be recovered if lost.
-              You'll be signed out and asked to sign back in with the new password to confirm it.
+            <div style={{ fontWeight: 600, marginBottom: 6 }}>Shell access (SSH)</div>
+            <div className="muted" style={{ fontSize: 12, marginBottom: 10, lineHeight: 1.55 }}>
+              The master runs OpenWrt with an SSH server (<code>dropbear</code>) that ships <strong>disabled</strong>.
+              Its own firmware enables SSH — and turns telnet off — as soon as a login password is set. That admin
+              password <em>is</em> the SSH password, for user <code>ubnt</code> on port&nbsp;22. It's the only
+              credential for this master and can't be recovered if lost, so record it somewhere safe. Setting it signs
+              you out so you can confirm the new password.
             </div>
+
+            {sshOn && (
+              <div className="note ok" style={{ marginBottom: 10 }}>
+                A login password is set, so SSH should be reachable. Connect with:
+                <div style={{ marginTop: 6 }}><code>ssh ubnt@{device.ip}</code></div>
+              </div>
+            )}
+            {sshOff && (
+              <div className="note warn" style={{ marginBottom: 10 }}>
+                This master is still on its default password, so SSH isn't enabled yet. Set a password below to turn it on.
+              </div>
+            )}
+
             <div className="row" style={{ gap: 8 }}>
               <input
-                type="text" value={pwDraft} placeholder="New password"
+                type="text" value={pwDraft} placeholder={sshOn ? 'New password (rotates SSH login)' : 'New login / SSH password'}
                 onChange={(e) => setPwDraft(e.target.value)} style={{ flex: 1 }} autoFocus
                 onKeyDown={(e) => { if (e.key === 'Enter' && pwDraft) savePassword(); }}
               />
-              <button className="primary" disabled={!pwDraft} onClick={savePassword}>Set password</button>
+              <button className="primary" disabled={!pwDraft} onClick={savePassword}>
+                {sshOff ? 'Set password & enable SSH' : 'Set password'}
+              </button>
               <button className="ghost" onClick={() => setSettingPw(false)}>Cancel</button>
             </div>
           </div>
-        )}
+          );
+        })()}
 
         {err && <div className="warnbox" style={{ marginTop: 12 }}>{err}</div>}
       </div>
@@ -289,9 +338,14 @@ export function MasterPanel({ device }: { device: Device }) {
           </div>
         )}
         {info?.endpoints.map((ep) => (
-          <EndpointCard key={ep.mac} ip={device.ip} ep={ep} latestFw={epFw?.version} onChanged={refresh} askConfirm={askConfirm} tick={tick} tuning={tuning} region={region} regionNote={regionNote} />
+          <EndpointCard key={ep.mac} ip={device.ip} ep={ep} latestFw={epFw?.version} onChanged={refresh} askConfirm={askConfirm} tick={tick} tuning={tuning} region={region} regionNote={regionNote}
+            label={labels[ep.mac.toUpperCase()]} lanDevices={lan?.devices ?? []} onLabels={setLabels}
+            detected={plc?.available ? plc.stations.find((s) => s.mac === ep.mac.toUpperCase() && s.bridged && !s.bridgedIsOwn)?.bridged : undefined} />
         ))}
       </div>
+
+      {/* ---- powerline chips ---- */}
+      <PlcCard plc={plc} endpoints={info?.endpoints ?? []} lan={lan?.devices ?? []} />
 
       {/* ---- history ---- */}
       <HistoryCard ip={device.ip} />

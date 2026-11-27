@@ -21,7 +21,9 @@ import {
 import { Poe, type Cmd, type CmdParams } from './protocol.js';
 import { evaluate, keyMatches, sessionCookie, accessKey } from './security.js';
 import { HistoryStore, startSampler } from './history.js';
-import { inferNetwork } from './network.js';
+import { inferNetwork, lanDevices, ifaceNameFor } from './network.js';
+import { readPlc } from './plc.js';
+import { LabelStore } from './labels.js';
 
 const PORT = Number(process.env.PORT ?? 4000);
 // Bind to localhost by default so the dashboard isn't exposed on the LAN.
@@ -239,6 +241,30 @@ app.post<{ Params: { ip: string; mac: string } }>(
     return { raw: res.json ?? res.raw };
   },
 );
+
+// --- address lookup + "what's plugged in" labels ----------------------------
+// /lan is only this computer's existing ARP table (no scanning): it lets the UI
+// show an IP and name beside a MAC, and offers devices to link to an adapter.
+const labels = new LabelStore(history.dir);
+
+app.get<{ Params: { ip: string } }>('/api/masters/:ip/lan', async (req, reply) => {
+  if (!guard(req, reply)) return;
+  return lanDevices(req.params.ip);
+});
+
+// Direct readings from the powerline chips, when the read-only helper is installed.
+app.get<{ Params: { ip: string } }>('/api/masters/:ip/plc', async (req, reply) => {
+  if (!guard(req, reply)) return;
+  return readPlc(ifaceNameFor(req.params.ip));
+});
+
+app.get('/api/labels', async () => labels.all());
+
+app.put<{ Params: { mac: string }; Body: { note?: string; deviceMac?: string } }>('/api/endpoints/:mac/label', async (req, reply) => {
+  const error = labels.set(req.params.mac, req.body ?? {});
+  if (error) return reply.code(400).send({ error });
+  return { ok: true, labels: labels.all() };
+});
 
 // --- history ---------------------------------------------------------------
 const RANGE_HOURS = [1, 6, 24, 168, 720];
