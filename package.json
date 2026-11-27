@@ -1,0 +1,25 @@
+{
+  "name": "ethermagic-dashboard",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Modern web dashboard to monitor, control and support redeployed Ubiquiti EtherMagic / UniFi PLC devices",
+  "workspaces": [
+    "server",
+    "web"
+  ],
+  "scripts": {
+    "dev": "concurrently -n server,web -c cyan,magenta \"npm:dev:server\" \"npm:dev:web\"",
+    "dev:server": "npm --workspace server run dev",
+    "dev:web": "npm --workspace web run dev",
+    "sim": "npm --workspace server run sim",
+    "build": "npm --workspace web run build",
+    "start": "npm --workspace server run start"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.0"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "esbuild@0.25.12": true
+  }
+}

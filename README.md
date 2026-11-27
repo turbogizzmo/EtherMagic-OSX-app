@@ -1,0 +1,100 @@
+# EtherMagic Dashboard
+
+A modern, self-hosted web app to **monitor, control and support** redeployed
+Ubiquiti EtherMagic / UniFi PLC devices (the powerline "switch" masters and
+their endpoints), built fresh to replace the discontinued 2017 Android app.
+
+It speaks the devices' real protocol, reverse-engineered from the decompiled
+legacy app:
+
+- **Discovery** — Ubiquiti UDP TLV beacons on port 10001 (`PLCPOE` /
+  `ETHERMAGIC-SWITCH`).
+- **Control** — one JSON command line → one JSON response line over TLS on the
+  master's port 443 (self-signed cert, trust-all), legacy plaintext on 8080.
+- **Support** — the master pulls signed firmware images from a URL, so this app
+  serves the images straight from your local `firmware-archive/` and hands the
+  device the link + md5.
+
+## What it does
+
+| Area | Features |
+|---|---|
+| **Monitor** | Live master list, endpoint inventory, PLC link quality (tx/rx + rating), PoE state, pairing status, firmware versions, uptime |
+| **Control** | Rename master/endpoints, Locate blink, endpoint LEDs on/off, per-port PoE (Off/24V/48V), pairing, reboot, factory reset |
+| **Support** | Flash master firmware, BLE firmware, and endpoint PLC firmware + regional PIB — all from the archived Ubiquiti-signed images, behind typed confirmations |
+
+## Requirements
+
+- Node.js 20+ (built on 26)
+- The sibling `../firmware-archive/` folder (auto-detected; override with `FIRMWARE_DIR`)
+
+## Run against real hardware
+
+```bash
+npm install
+npm run build        # build the web UI
+npm start            # serves UI + API on http://localhost:4000
+```
+
+Open http://localhost:4000. Masters on the same LAN appear automatically; for one
+on another subnet, add it by IP. The host running this must be able to reach the
+masters on UDP/10001 and TCP/443, **and** the masters must be able to reach this
+host's `/fw` server for firmware upgrades (it auto-detects the host LAN IP; override
+with `HOST_LAN_IP`).
+
+### Dev mode (hot reload)
+
+```bash
+npm install
+npm run dev          # server on :4000, Vite UI on :5173
+```
+
+## Try it with the built-in simulator (no hardware)
+
+A virtual master with three endpoints that speaks the real protocol:
+
+```bash
+npm install
+# terminal 1 — virtual device (TLS control on :8443, beacons to 127.0.0.1)
+npm run sim
+# terminal 2 — dashboard pointed at the simulator's control port
+CONTROL_PORT=8443 npm run dev
+```
+
+Open http://localhost:5173, select the discovered **Garage PLC** master, sign in
+with password `ubnt`, and exercise monitoring, control and (simulated) firmware
+flashing. Override the sim with `SIM_PORT` / `SIM_PASSWORD`.
+
+## Configuration
+
+| Env | Default | Purpose |
+|---|---|---|
+| `PORT` | `4000` | API + UI + firmware host port |
+| `HOST` | `127.0.0.1` | bind address. Localhost by default so the dashboard isn't exposed on the LAN. Set `0.0.0.0` to open it from other devices **or to flash firmware** (the master must reach this host's `/fw`) |
+| `FIRMWARE_DIR` | auto | path to `firmware-archive` |
+| `HOST_LAN_IP` | auto | IP the masters use to pull firmware |
+| `CONTROL_PORT` | `443` | master control port (set `8443` for the sim) |
+| `CONTROL_TLS` | `1` | set `0` for the legacy plaintext (:8080) path |
+
+> **Firmware flashing & the bind address:** the master pulls firmware images from this host over HTTP, so the server must be reachable from the master's network. With the default localhost bind, firmware routes are refused with a clear message; start with `HOST=0.0.0.0 npm start` when you need to flash.
+
+## Safety notes
+
+- Firmware flashing is gated behind a typed `UPGRADE` confirmation; factory
+  resets behind `FACTORY`. A failed powerline flash can brick an endpoint.
+- The endpoint PIB sets radio-emission parameters — the NA/EU choice must match
+  where the units operate (regulatory compliance).
+- The control channel trusts any TLS cert (the devices ship self-signed), so run
+  this on a trusted LAN segment.
+
+## Layout
+
+```
+server/   Node + Fastify API, UDP discovery, TLS control client, firmware host
+  src/protocol.ts   wire protocol (mirrors the decompiled Packet.java)
+  src/control.ts    TLS command client
+  src/discovery.ts  UDP beacon discovery
+  src/firmware.ts   archive catalog + LAN addressing
+  src/sim/          virtual device for hardware-free testing
+web/      React + Vite dashboard UI
+```
