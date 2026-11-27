@@ -15,7 +15,7 @@ export interface SendOptions {
 }
 
 /** Connection errors worth retrying: the unit can briefly drop off the LAN. */
-const TRANSIENT = new Set(['EHOSTUNREACH', 'ENETUNREACH', 'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EPIPE']);
+const TRANSIENT = new Set(['EHOSTUNREACH', 'EHOSTDOWN', 'ENETUNREACH', 'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EPIPE']);
 function isTransient(err: any): boolean {
   const code = err?.code;
   const msg = String(err?.message ?? '');
@@ -130,16 +130,47 @@ export async function sendCommand<T = any>(
 }
 
 /**
+ * Why a command should be treated as failed, or null if the device confirmed it.
+ * The legacy app accepts a reply only when its `status` is "Success"
+ * (case-insensitive); the bundled simulator answers "ok".
+ */
+export function commandFailure(res: CommandResult): string | null {
+  if (!res.ok) return res.error || 'no response from device';
+  const j = res.json as Record<string, unknown> | undefined;
+  const shown = res.raw.length > 200 ? res.raw.slice(0, 200) + '…' : res.raw;
+  if (!j || typeof j !== 'object') return `unexpected response from device: ${shown || '(empty)'}`;
+  const status = String(j.status ?? '').trim();
+  const s = status.toLowerCase();
+  if (s === 'success' || s === 'ok') return null;
+  if (!status) return `device gave no status, so the command may not have applied: ${shown}`;
+  const detail = j.error ?? j.message ?? j.msg ?? j.reason;
+  return `device returned "${status}"${detail ? `: ${String(detail)}` : ''}`;
+}
+
+/** True when the device answered, but with a non-success status. */
+export function deviceRejected(res: CommandResult): boolean {
+  const j = res.json as Record<string, unknown> | undefined;
+  return res.ok && !!j && typeof j === 'object' && !!String(j.status ?? '').trim() && commandFailure(res) !== null;
+}
+
+/**
  * Authenticate to a master. The daemon returns a token; firmware builds have
  * used slightly different field names, so accept the common variants.
  */
-export async function authenticate(host: string, password: string, opts: SendOptions = {}): Promise<string | null> {
+export interface AuthResult {
+  token: string | null;
+  /** set when the master could not be reached at all (as opposed to refusing the password) */
+  unreachable?: string;
+}
+
+export async function authenticate(host: string, password: string, opts: SendOptions = {}): Promise<AuthResult> {
   const res = await sendCommand<Record<string, any>>(host, 'mstrauth', { password }, undefined, opts);
   if (process.env.DEBUG_AUTH) {
     // eslint-disable-next-line no-console
     console.log(`[DEBUG_AUTH] ${host} ok=${res.ok} raw=${JSON.stringify(res.raw)} err=${res.error ?? ''}`);
   }
-  if (!res.ok || !res.json) return null;
+  if (!res.ok) return { token: null, unreachable: res.error || 'no response' };
+  if (!res.json) return { token: null };
   const j = res.json;
-  return j.authToken ?? j.token ?? j.auth_token ?? j.auth ?? j.authtoken ?? j.sessionid ?? j.session ?? null;
+  return { token: j.authToken ?? j.token ?? j.auth_token ?? j.auth ?? j.authtoken ?? j.sessionid ?? j.session ?? null };
 }

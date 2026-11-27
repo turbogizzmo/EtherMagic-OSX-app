@@ -6,3 +6,9 @@ dist/
 
 # runtime session store
 server/.sessions.json
+
+# dashboard access key (generated)
+server/.dashboard-key
+
+# recorded link history and events
+server/data/

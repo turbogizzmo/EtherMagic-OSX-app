@@ -10,6 +10,8 @@ export interface Device {
   model?: string;
   firmware?: string;
   addressMode?: string;
+  netmask?: string;
+  gateway?: string;
   isDefaultPassword?: boolean;
   isMaster: boolean;
   authed: boolean;
@@ -38,6 +40,10 @@ export interface Endpoint {
   ethSpeed?: string;
   ethDuplex?: string;
   fwUpgrading?: boolean;
+  attachedMac?: string;
+  totalPackets?: number;
+  bleVersion?: string;
+  uptimeSeconds?: number;
   online?: boolean;
   id?: number;
 }
@@ -48,8 +54,59 @@ export interface MasterInfo {
   firmware?: string;
   bleFirmware?: string;
   mac?: string;
+  bleMac?: string;
   uptimeSeconds?: number;
+  /** plc_zone as the master reports it, e.g. "NA" / "EU" */
+  region?: string;
+  ipMode?: string;
+  plcVersion?: string;
+  hwRev?: string;
+  ethStatus?: string;
+  ethSpeed?: string;
+  ethDuplex?: string;
+  hasPassword?: boolean;
   endpoints: Endpoint[];
+}
+
+/** [bucket start ms, tx Mbps, rx Mbps, tx SNR dB, rx SNR dB] */
+export type HistoryPoint = [number, number | null, number | null, number | null, number | null];
+
+export interface HistoryData {
+  enabled: boolean;
+  intervalSeconds: number;
+  retentionDays: number;
+  hours: number;
+  from: number;
+  to: number;
+  bucketMs: number;
+  endpoints: { mac: string; name?: string; points: HistoryPoint[] }[];
+}
+
+export interface DashEvent {
+  t: number;
+  kind: string;
+  text: string;
+  mac?: string;
+}
+
+/** Netmask / gateway taken from the dashboard host's own network (the master doesn't report them). */
+export interface InferredNetwork {
+  netmask: string;
+  gateway?: string;
+  inferred: true;
+}
+
+export interface Condition {
+  responseMs: number;
+  beaconAgeSeconds: number | null;
+  recorded: {
+    windowHours: number;
+    answeredPct: number | null;
+    reboots: number;
+    outages: number;
+    endpointDrops: number;
+    lastRebootSeen?: number;
+  } | null;
 }
 
 export interface FwImage {
@@ -61,6 +118,9 @@ export interface FwImage {
   url: string;
 }
 
+/** Fired on window when the server asks for the dashboard access key. */
+export const KEY_REQUIRED = 'em-dashboard-key-required';
+
 async function req<T>(method: string, url: string, body?: unknown): Promise<T> {
   const res = await fetch(url, {
     method,
@@ -69,19 +129,24 @@ async function req<T>(method: string, url: string, body?: unknown): Promise<T> {
   });
   const text = await res.text();
   const json = text ? JSON.parse(text) : {};
+  // The server wants the dashboard access key (we're not on the host machine).
+  if (res.status === 401 && json.code === 'dashboard-key') window.dispatchEvent(new Event(KEY_REQUIRED));
   if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
   return json as T;
 }
 
 export const api = {
   health: () => req<{ ok: boolean; firmwareDir: string; lan: string }>('GET', '/api/health'),
+  login: (key: string) => req('POST', '/api/login', { key }),
   devices: () => req<Device[]>('GET', '/api/devices'),
   probe: () => req('POST', '/api/discover/probe'),
   addManual: (ip: string) => req('POST', '/api/discover/manual', { ip }),
   auth: (ip: string, password: string) => req('POST', `/api/masters/${ip}/auth`, { password }),
   setup: (ip: string, password: string) => req('POST', `/api/masters/${ip}/setup`, { password }),
   logout: (ip: string) => req('POST', `/api/masters/${ip}/logout`),
-  info: (ip: string) => req<{ info: MasterInfo; raw: unknown }>('GET', `/api/masters/${ip}/info`),
+  info: (ip: string) => req<{ info: MasterInfo; raw: unknown; network?: InferredNetwork | null; condition?: Condition }>('GET', `/api/masters/${ip}/info`),
+  history: (ip: string, hours: number) => req<HistoryData>('GET', `/api/masters/${ip}/history?hours=${hours}`),
+  events: (ip: string) => req<{ enabled: boolean; events: DashEvent[] }>('GET', `/api/masters/${ip}/events?limit=100`),
   setName: (ip: string, name: string) => req('POST', `/api/masters/${ip}/name`, { name }),
   setPassword: (ip: string, password: string) => req('POST', `/api/masters/${ip}/password`, { password }),
   locate: (ip: string) => req('POST', `/api/masters/${ip}/locate`),

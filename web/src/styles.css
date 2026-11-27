@@ -135,3 +135,50 @@ input:focus, select:focus { outline: none; border-color: var(--accent); }
 .muted { color: var(--muted); }
 .mono { font-family: ui-monospace, monospace; }
 details.raw { margin-top: 10px; } details.raw pre { background: #0e141d; padding: 12px; border-radius: 9px; overflow-x: auto; border: 1px solid var(--border); font-size: 12px; }
+
+.note { font-size: 12px; line-height: 1.45; padding: 7px 10px; border-radius: 8px; border: 1px solid var(--border); margin-top: 8px; color: var(--muted); }
+.note.warn { border-color: #5c4a1f; background: #241d0e; color: var(--warn); }
+.pill.warn { color: var(--warn); border-color: #5c4a1f; }
+.ep-details { margin-top: 12px; font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.ep-details .mono { font-size: 11px; }
+.kv .v.small { font-size: 12px; word-break: break-all; }
+
+/* ---- link history ---- */
+.line-key { display: inline-block; width: 14px; height: 2px; border-radius: 2px; vertical-align: middle; margin-right: 4px; }
+.hlegend { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 12px; margin: 14px 0 6px; }
+.hgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 18px 26px; margin-top: 10px; }
+.hcell-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; font-size: 13px; margin-bottom: 8px; }
+.hcell-now { display: inline-flex; gap: 10px; font-size: 12px; white-space: nowrap; }
+.hchart { display: grid; grid-template-columns: 30px 1fr; grid-template-rows: 110px auto; column-gap: 6px; }
+.hchart-y { position: relative; font-size: 10px; color: var(--muted); }
+.hchart-y span { position: absolute; right: 0; transform: translateY(-50%); }
+.hchart-plot { position: relative; cursor: crosshair; touch-action: none; }
+.hchart-plot svg { display: block; width: 100%; height: 100%; overflow: visible; }
+.hchart-hair { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--muted); opacity: .6; pointer-events: none; }
+.hchart-dot { position: absolute; width: 8px; height: 8px; border-radius: 50%; transform: translate(-50%, -50%); box-shadow: 0 0 0 2px var(--panel); pointer-events: none; }
+.hchart-tip { position: absolute; top: 0; z-index: 5; pointer-events: none; white-space: nowrap; font-size: 12px; padding: 7px 10px; border-radius: 8px; background: #0e141d; border: 1px solid var(--border); }
+.hchart-tip-row { display: flex; align-items: center; gap: 6px; margin-top: 3px; }
+.hchart-x { grid-column: 2; display: flex; justify-content: space-between; font-size: 10px; color: var(--muted); margin-top: 5px; }
+.htable { border-collapse: collapse; font-size: 12px; margin-top: 10px; width: 100%; }
+.htable th, .htable td { text-align: left; padding: 5px 10px; border-bottom: 1px solid var(--border); font-variant-numeric: tabular-nums; }
+.htable th { color: var(--muted); font-weight: 400; }
+.events { max-height: 320px; overflow-y: auto; }
+.event { display: grid; grid-template-columns: 130px 1fr; gap: 12px; padding: 7px 0; border-top: 1px solid var(--border); font-size: 13px; }
+.event:first-child { border-top: none; }
+.event .mono { font-size: 11px; }
+
+/* ---- master condition ---- */
+.cond { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; margin-top: 16px; }
+.cond-status { grid-column: 1 / -1; display: flex; align-items: center; gap: 12px; padding: 12px 14px; border-radius: 10px; border: 1px solid var(--border); background: var(--panel-2); }
+.cond-status.ok { border-color: #1f5c3f; }
+.cond-status.warn { border-color: #5c4a1f; background: #241d0e; }
+.cond-icon { font-size: 20px; width: 26px; text-align: center; }
+.cond-status.ok .cond-icon { color: var(--good); }
+.cond-status.warn .cond-icon { color: var(--warn); }
+.cond-title { font-weight: 600; font-size: 15px; }
+.tile { padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--panel-2); min-width: 0; }
+.tile.bad { border-color: #5c4a1f; }
+.tile .k { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .05em; }
+.tile .v { font-size: 17px; font-weight: 600; margin-top: 4px; font-variant-numeric: tabular-nums; }
+.tile .s { color: var(--muted); font-size: 11px; margin-top: 3px; line-height: 1.4; }
+.tile-flag { color: var(--warn); }

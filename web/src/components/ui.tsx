@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react';
 
 // ---- toasts ---------------------------------------------------------------
 interface Toast { id: number; msg: string; kind: 'ok' | 'err' }
@@ -56,6 +56,16 @@ export interface ConfirmOpts {
 export function Confirm({ opts, onCancel, onConfirm }: { opts: ConfirmOpts; onCancel: () => void; onConfirm: () => void }) {
   const [typed, setTyped] = useState('');
   const ready = !opts.confirmWord || typed === opts.confirmWord;
+  // Escape always cancels. Enter confirms only once the typed word matches; for
+  // dialogs with no word to type, Enter is ignored so a stray keypress can't confirm.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onCancel();
+      else if (e.key === 'Enter' && opts.confirmWord && ready) onConfirm();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onCancel, onConfirm, opts.confirmWord, ready]);
   return (
     <div className="modal-bg" onClick={onCancel}>
       <div className="modal" onClick={(e) => e.stopPropagation()}>

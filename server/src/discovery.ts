@@ -13,7 +13,7 @@ import {
   type DiscoveredDevice,
 } from './protocol.js';
 
-/** A device is dropped from the table if unheard for this long. */
+/** A device is marked offline (but kept in the table) if unheard for this long. */
 const STALE_MS = 30_000;
 
 export class DiscoveryService extends EventEmitter {
@@ -28,7 +28,12 @@ export class DiscoveryService extends EventEmitter {
     this.socket = socket;
 
     socket.on('message', (msg, rinfo) => {
-      const dev = parseBeacon(msg, rinfo.address);
+      let dev: DiscoveredDevice | null = null;
+      try {
+        dev = parseBeacon(msg, rinfo.address);
+      } catch {
+        return; // anything on the LAN can send to this port; ignore junk
+      }
       if (!dev || !dev.wifimac) return;
       dev.lastSeen = Date.now();
       dev.online = true;
@@ -85,6 +90,22 @@ export class DiscoveryService extends EventEmitter {
       if (a.isMaster !== b.isMaster) return a.isMaster ? -1 : 1;
       return (a.hostname ?? a.ip).localeCompare(b.hostname ?? b.ip);
     });
+  }
+
+  /** Is this IP a device we discovered or the user added? */
+  knows(ip: string): boolean {
+    for (const d of this.devices.values()) if (d.ip === ip) return true;
+    return false;
+  }
+
+  /**
+   * Remember a master from a previous run so it is listed (as offline) straight
+   * after a restart, instead of vanishing until its next beacon. Its beacon, keyed
+   * by the same MAC, then takes over the entry.
+   */
+  seed(ip: string, mac: string, hostname?: string, firmware?: string): void {
+    if (this.devices.has(mac)) return;
+    this.devices.set(mac, { ip, wifimac: mac, hostname: hostname ?? ip, firmware, isMaster: true, lastSeen: 0, online: false });
   }
 
   /** Manually record a master by IP (for units on another subnet). */

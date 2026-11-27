@@ -9,6 +9,7 @@
  *   SIM_PORT          control TLS port (default 8443)
  *   DISCOVERY_TARGET  where to send beacons (default 127.0.0.1)
  *   SIM_PASSWORD      auth password (default "ubnt")
+ *   SIM_BEACONS       set 0 to send no discovery beacons
  */
 import tls from 'node:tls';
 import dgram from 'node:dgram';
@@ -22,28 +23,38 @@ const DISCOVERY_TARGET = process.env.DISCOVERY_TARGET ?? '127.0.0.1';
 const SIM_PASSWORD = process.env.SIM_PASSWORD ?? 'ubnt';
 
 // --- fake device state -----------------------------------------------------
+// Field names and shapes mirror what a real master (fw 1.22) returns, so the
+// dashboard exercises the same parsing it uses against hardware.
 interface SimEndpoint {
-  slvmac: string;
+  id: number;
+  mac: string;
   name: string;
-  poe: number;
-  paired: boolean;
-  'plc-version': string;
-  tx: number;
-  rx: number;
-  online: boolean;
+  poe: number; // volts, as the real master reports it: 0 / 24 / 48
+  sw_ver: string;
+  txphyrate: number;
+  rxphyrate: number;
+  txsnr: number;
+  rxsnr: number;
+  estatus: 'On' | 'Off';
+  espeed: string;
+  eduplex: string;
 }
+
+const PLC_VERSION = 'MAC-QCA7500-2.2.1.770-00-20160307-CS';
+const HW_VER = 'PLC_POE_SLV: BOM1: 113-00464-07 BOM2: 113-00467-02';
 
 const state = {
   name: 'Garage PLC',
   model: 'ETHERMAGIC-SWITCH',
   mac: '04:18:D6:AA:BB:01',
-  fwversion: '1.20.0',
-  ble_version: '0.7.0',
+  ble_mac: '04:18:d6:aa:bb:02',
+  fwversion: '1.20',
+  ble_version: '0.7',
   uptime: 184523,
   endpoints: <SimEndpoint[]>[
-    { slvmac: '04:18:D6:AA:BB:11', name: 'Office drop', poe: 2, paired: true, 'plc-version': '1.9.0', tx: 486, rx: 512, online: true },
-    { slvmac: '04:18:D6:AA:BB:12', name: 'Camera — driveway', poe: 1, paired: true, 'plc-version': '1.9.0', tx: 221, rx: 240, online: true },
-    { slvmac: '04:18:D6:AA:BB:13', name: 'Shed AP', poe: 0, paired: true, 'plc-version': '1.8.0', tx: 78, rx: 61, online: true },
+    { id: 2, mac: '04:18:D6:AA:BB:11', name: 'Office drop', poe: 48, sw_ver: '1.10', txphyrate: 486, rxphyrate: 512, txsnr: 28, rxsnr: 27, estatus: 'On', espeed: '1000', eduplex: 'Full' },
+    { id: 3, mac: '04:18:D6:AA:BB:12', name: 'Camera — driveway', poe: 24, sw_ver: '1.9', txphyrate: 221, rxphyrate: 240, txsnr: 17, rxsnr: 16, estatus: 'On', espeed: '100', eduplex: 'Full' },
+    { id: 4, mac: '04:18:D6:AA:BB:13', name: 'Shed AP', poe: 0, sw_ver: '1.8', txphyrate: 78, rxphyrate: 61, txsnr: 7, rxsnr: 5, estatus: 'Off', espeed: '10', eduplex: 'Half' },
   ],
 };
 
@@ -51,16 +62,43 @@ let authToken: string | null = null;
 // password the firmware stores (XOR-hex encoded, as the app transmits it)
 let encodedPw = encodePassword(SIM_PASSWORD);
 
-// jitter link rates so the dashboard shows live movement
+// jitter link rates and SNR so the dashboard shows live movement
 setInterval(() => {
+  const j = (span: number) => Math.round((Math.random() - 0.5) * span);
   for (const e of state.endpoints) {
-    if (!e.online) continue;
-    const j = () => Math.max(0, Math.round((Math.random() - 0.5) * 40));
-    e.tx = Math.min(600, Math.max(0, e.tx + j()));
-    e.rx = Math.min(600, Math.max(0, e.rx + j()));
+    e.txphyrate = Math.min(600, Math.max(1, e.txphyrate + j(30)));
+    e.rxphyrate = Math.min(600, Math.max(1, e.rxphyrate + j(30)));
+    e.txsnr = Math.min(40, Math.max(1, e.txsnr + j(2)));
+    e.rxsnr = Math.min(40, Math.max(1, e.rxsnr + j(2)));
   }
   state.uptime += 2;
 }, 2000);
+
+/** Master fields, as both mstrinfo and plclinkquality return them. */
+function masterFields() {
+  return {
+    medium_time: '0.00',
+    name: state.name,
+    fw_version: state.fwversion,
+    ip_mode: 'dhcp',
+    uptime: state.uptime,
+    ble_mac: state.ble_mac,
+    estatus: 'On',
+    defaultpasswd: '0',
+    bomrev: '23',
+    ble_version: state.ble_version,
+    eduplex: 'Full',
+    espeed: '1000',
+    ip: '127.0.0.1',
+    mac: state.mac,
+    plc_zone: 'NA',
+    plc_version: PLC_VERSION,
+    status: 'Success',
+  };
+}
+
+const OK = { status: 'Success' };
+const fail = (error: string) => ({ status: 'Error', error });
 
 // --- control command handling ---------------------------------------------
 function handle(line: string): object {
@@ -68,7 +106,7 @@ function handle(line: string): object {
   try {
     msg = JSON.parse(line);
   } catch {
-    return { status: 'error', error: 'bad json' };
+    return fail('bad json');
   }
   const cmd = msg.cmd as string;
 
@@ -81,75 +119,74 @@ function handle(line: string): object {
     return { status: 'Error' };
   }
 
-  // mstrsetpwd on a default/unprovisioned master needs no prior token
-  if (cmd === 'mstrsetpwd') {
-    encodedPw = msg.password;
-    return { status: 'Success' };
-  }
-
+  // plclinkquality carries no auth token on the real protocol
   if (cmd === 'plclinkquality') {
-    return { status: 'ok', endpoints: state.endpoints.map((e) => ({ slvmac: e.slvmac, tx: e.tx, rx: e.rx })) };
+    return {
+      ...masterFields(),
+      slv_table: state.endpoints.map((e) => ({
+        ...e,
+        plc_version: PLC_VERSION,
+        hw_ver: HW_VER,
+        attached_device_mac: '',
+        total_packets: '0',
+        ble_version: '0.0.1',
+        fw_upgrading: 0,
+        uptime: 0,
+      })),
+    };
   }
 
   // all other commands require a valid token
-  if (!authToken || msg.authToken !== authToken) return { status: 'error', error: 'unauthorized' };
+  if (!authToken || msg.authToken !== authToken) return fail('unauthorized');
 
-  const ep = (mac: string) => state.endpoints.find((e) => e.slvmac === mac);
+  const ep = (mac: string) => state.endpoints.find((e) => e.mac === mac);
+  /** run fn on the addressed endpoint, or report it unknown */
+  const onEp = (fn: (e: SimEndpoint) => void) => {
+    const e = ep(msg.slvmac);
+    if (!e) return fail('unknown endpoint');
+    fn(e);
+    return OK;
+  };
 
   switch (cmd) {
     case 'mstrinfo':
-      return {
-        status: 'ok',
-        name: state.name,
-        model: state.model,
-        mac: state.mac,
-        fwversion: state.fwversion,
-        ble_version: state.ble_version,
-        uptime: state.uptime,
-        endpoints: state.endpoints,
-      };
+      return masterFields();
+    case 'mstrsetpwd':
+      encodedPw = msg.password;
+      return OK;
     case 'mstrsetname':
       state.name = msg.name;
-      return { status: 'ok' };
+      return OK;
     case 'mstrlocate':
     case 'mstrreset':
     case 'mstrpair':
-      return { status: 'ok' };
+      return OK;
     case 'mstrfactory':
-      return { status: 'ok', note: 'factory reset (simulated)' };
+      return { ...OK, note: 'factory reset (simulated)' };
     case 'mstrfwupgrade':
     case 'mstrbtupgrade':
-      return { status: 'ok', note: `upgrade started (simulated) from ${msg['img-link']}` };
-    case 'slvgetpairstatus': {
-      const e = ep(msg.slvmac);
-      return e ? { status: 'ok', slvmac: e.slvmac, paired: e.paired } : { status: 'error', error: 'unknown endpoint' };
-    }
-    case 'slvsetname': {
-      const e = ep(msg.slvmac);
-      if (e) e.name = msg.name;
-      return { status: 'ok' };
-    }
-    case 'slvsetpoe': {
-      const e = ep(msg.slvmac);
-      if (e) e.poe = msg.poe;
-      return { status: 'ok' };
-    }
+      return { ...OK, note: `upgrade started (simulated) from ${msg['img-link']}` };
+    case 'slvgetpairstatus':
+      return ep(msg.slvmac) ? { ...OK, avln_status: 1 } : fail('unknown endpoint');
+    case 'slvsetname':
+      return onEp((e) => (e.name = msg.name));
+    case 'slvsetpoe':
+      // command code 0/1/2 -> reported volts 0/24/48
+      return [0, 1, 2].includes(msg.poe) ? onEp((e) => (e.poe = msg.poe * 24)) : fail('bad poe value');
     case 'slvlocate':
     case 'slvreset':
-      return { status: 'ok' };
-    case 'slvfactory': {
-      const e = ep(msg.slvmac);
-      if (e) e.paired = false;
-      return { status: 'ok' };
-    }
     case 'slvallledon':
     case 'slvallledoff':
-      return { status: 'ok' };
+      return onEp(() => {});
+    case 'slvfactory':
+      // a factory-reset endpoint leaves the master's table until re-paired
+      return onEp((e) => state.endpoints.splice(state.endpoints.indexOf(e), 1));
     case 'slvfwupgrade':
+      return ep(msg.slvmac) ? { ...OK, note: 'endpoint upgrade started (simulated)' } : fail('unknown endpoint');
     case 'slvfwupgradeall':
-      return { status: 'ok', note: 'endpoint upgrade started (simulated)' };
+      return { ...OK, note: 'endpoint upgrade started (simulated)' };
     default:
-      return { status: 'error', error: `unknown cmd ${cmd}` };
+      return fail(`unknown cmd ${cmd}`);
   }
 }
 
@@ -218,10 +255,13 @@ function sendBeacon() {
   const b = encodeBeacon();
   beaconSock.send(b, 0, b.length, DISCOVERY_PORT, DISCOVERY_TARGET, () => {});
 }
-beaconSock.bind(() => {
-  setInterval(sendBeacon, 3000);
-  sendBeacon();
-  console.log(`[sim] emitting discovery beacons to ${DISCOVERY_TARGET}:${DISCOVERY_PORT}`);
-});
+// SIM_BEACONS=0 keeps the simulator quiet on the network (used by the tests).
+if (process.env.SIM_BEACONS !== '0') {
+  beaconSock.bind(() => {
+    setInterval(sendBeacon, 3000);
+    sendBeacon();
+    console.log(`[sim] emitting discovery beacons to ${DISCOVERY_TARGET}:${DISCOVERY_PORT}`);
+  });
+}
 
 process.on('SIGINT', () => process.exit(0));

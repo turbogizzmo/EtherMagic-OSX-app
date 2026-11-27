@@ -1,6 +1,13 @@
 import { useEffect, useState } from 'react';
 import { api, type Endpoint } from '../api';
 import { useAction, type ConfirmOpts } from './ui';
+import { endpointNotes, fwStatus, FW_LABEL } from '../health';
+
+export function uptime(s?: number): string {
+  if (!s) return '—';
+  const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
+  return [d && `${d}d`, h && `${h}h`, `${m}m`].filter(Boolean).join(' ');
+}
 
 const POE_LABEL: Record<number, string> = { 0: 'Off', 1: '24V', 2: '48V' };
 
@@ -32,6 +39,9 @@ export function EndpointCard({
   askConfirm,
   tick,
   tuning,
+  region,
+  regionNote,
+  latestFw,
 }: {
   ip: string;
   ep: Endpoint;
@@ -39,6 +49,11 @@ export function EndpointCard({
   askConfirm: (opts: ConfirmOpts, action: () => Promise<unknown>) => void;
   tick?: number;
   tuning?: boolean;
+  /** PIB region chosen in the master panel (defaults to what the master reports) */
+  region: 'na' | 'eu';
+  regionNote: string;
+  /** newest endpoint PLC firmware in the archive, for the up-to-date badge */
+  latestFw?: string;
 }) {
   const run = useAction();
   const [editing, setEditing] = useState(false);
@@ -55,6 +70,8 @@ export function EndpointCard({
   const rx = ep.linkRx ?? 0;
   const q = ep.linkQuality || (tx || rx ? 'Poor' : '');
   const pct = (v: number) => Math.min(100, Math.round((v / 600) * 100));
+  const fw = fwStatus(ep.firmware, latestFw);
+  const notes = endpointNotes(ep);
 
   return (
     <div className="endpoint">
@@ -80,6 +97,7 @@ export function EndpointCard({
             <strong>{ep.name || 'Unnamed endpoint'}</strong>
           )}
           <span className={`pill ${ep.paired ? 'on' : 'off'}`}>{ep.paired ? 'paired' : 'unpaired'}</span>
+          {ep.online === false && <span className="pill warn">no powerline link</span>}
         </div>
         <span className="mac">{ep.mac}</span>
       </div>
@@ -105,7 +123,10 @@ export function EndpointCard({
             <span className={`pill ${ep.ethStatus === 'On' ? 'on' : 'off'}`}>{ep.ethStatus || '—'}</span>
             {ep.ethStatus === 'On' && <span className="muted" style={{ fontSize: 12, marginLeft: 6 }}>{ep.ethSpeed}M {ep.ethDuplex}</span>}
           </div>
-          <div className="muted" style={{ fontSize: 11, marginTop: 4 }}>PLC fw {ep.firmware || '—'}</div>
+          <div className="muted" style={{ fontSize: 11, marginTop: 6 }}>
+            PLC fw {ep.firmware || '—'}
+            {fw && <span className={`pill ${fw === 'current' ? 'on' : 'warn'}`} style={{ marginLeft: 6, fontSize: 10 }}>{FW_LABEL[fw]}</span>}
+          </div>
         </div>
         <div className="kv">
           <div className="k">PoE output {ep.poeVolts !== undefined && <span className="muted">· {ep.poeVolts}V</span>}</div>
@@ -114,7 +135,21 @@ export function EndpointCard({
               <button
                 key={v}
                 className={ep.poe === v ? 'on' : ''}
-                onClick={() => run(() => api.epPoe(ip, ep.mac, v), `PoE set to ${POE_LABEL[v]}`).then(onChanged)}
+                onClick={() => {
+                  if (ep.poe === v) return; // already in this state
+                  askConfirm(
+                    {
+                      title: `Set PoE to ${POE_LABEL[v]} on ${ep.name || ep.mac}?`,
+                      body: `Currently ${POE_LABEL[ep.poe ?? 0] ?? 'unknown'}. This changes the power on the endpoint's Ethernet port immediately.`,
+                      warn: v === 0
+                        ? 'Whatever is powered from this port will lose power.'
+                        : `Make sure the attached device is rated for ${POE_LABEL[v]} PoE — the wrong voltage can damage it.`,
+                      confirmLabel: v === 0 ? 'Turn PoE off' : `Set ${POE_LABEL[v]}`,
+                      danger: true,
+                    },
+                    () => api.epPoe(ip, ep.mac, v),
+                  );
+                }}
               >
                 {POE_LABEL[v]}
               </button>
@@ -124,23 +159,49 @@ export function EndpointCard({
         </div>
       </div>
 
+      <div className="ep-details">
+        {/* This firmware often leaves these two blank/zero; only show them when populated. */}
+        {ep.attachedMac && <span>Attached device: <span className="mono">{ep.attachedMac.toUpperCase()}</span></span>}
+        {!!ep.totalPackets && <span>Packets: {ep.totalPackets.toLocaleString()}</span>}
+        {ep.bleVersion && <span>BLE fw {ep.bleVersion}</span>}
+        {!!ep.uptimeSeconds && <span>Up {uptime(ep.uptimeSeconds)}</span>}
+        {ep.hwVer && <span className="mono">{ep.hwVer}</span>}
+      </div>
+
+      {notes.map((n) => <div key={n.text} className={`note ${n.level}`}>{n.level === 'warn' ? '⚠ ' : ''}{n.text}</div>)}
+
       <div className="row" style={{ marginTop: 14, gap: 8 }}>
-        <button className="sm" onClick={() => setEditing(true)}>Rename</button>
+        <button className="sm" onClick={() => { setName(ep.name ?? ''); setEditing(true); }}>Rename</button>
         <button className="sm" onClick={() => run(() => api.epLocate(ip, ep.mac), 'Locate blink sent')}>Locate</button>
-        <button className="sm" onClick={() => run(() => api.epReset(ip, ep.mac), 'Reboot sent')}>Reboot</button>
+        <button
+          className="sm"
+          onClick={() =>
+            askConfirm(
+              {
+                title: `Reboot ${ep.name || ep.mac}?`,
+                body: 'The endpoint drops off the powerline network while it restarts.',
+                warn: (ep.poeVolts ?? 0) > 0 ? 'Anything powered from its PoE port may lose power during the restart.' : undefined,
+                confirmLabel: 'Reboot',
+              },
+              () => api.epReset(ip, ep.mac),
+            )
+          }
+        >
+          Reboot
+        </button>
         <button
           className="sm"
           onClick={() =>
             askConfirm(
               {
                 title: `Upgrade ${ep.name || ep.mac}?`,
-                body: 'Flashes the latest archived endpoint PLC firmware and regional PIB. The endpoint pulls the image from this dashboard.',
-                warn: 'A failed powerline flash can brick an endpoint. Do not interrupt power during the upgrade.',
+                body: `Flashes the latest archived endpoint PLC firmware and the ${region.toUpperCase()} PIB. The endpoint pulls the image from this dashboard.`,
+                warn: `${regionNote} The PIB region must match where this unit operates. A failed powerline flash can brick an endpoint — do not interrupt power during the upgrade.`,
                 confirmWord: 'UPGRADE',
                 confirmLabel: 'Flash endpoint',
                 danger: true,
               },
-              () => api.epUpgrade(ip, ep.mac, 'na'),
+              () => api.epUpgrade(ip, ep.mac, region),
             )
           }
         >

@@ -38,9 +38,12 @@ npm start            # serves UI + API on http://localhost:4000
 
 Open http://localhost:4000. Masters on the same LAN appear automatically; for one
 on another subnet, add it by IP. The host running this must be able to reach the
-masters on UDP/10001 and TCP/443, **and** the masters must be able to reach this
-host's `/fw` server for firmware upgrades (it auto-detects the host LAN IP; override
-with `HOST_LAN_IP`).
+masters on UDP/10001 and TCP/443.
+
+By default the server listens on **localhost only**. To flash firmware (the masters
+must be able to pull images from this host's `/fw` server) or to open the dashboard
+from another device, start it with `HOST=0.0.0.0 npm start`. It auto-detects the
+host LAN IP for firmware links; override with `HOST_LAN_IP`.
 
 ### Dev mode (hot reload)
 
@@ -65,18 +68,63 @@ Open http://localhost:5173, select the discovered **Garage PLC** master, sign in
 with password `ubnt`, and exercise monitoring, control and (simulated) firmware
 flashing. Override the sim with `SIM_PORT` / `SIM_PASSWORD`.
 
+## Tests
+
+```bash
+npm test             # unit tests + an end-to-end run of the server against the simulator
+npm run typecheck    # TypeScript check for server and web (vite build does not typecheck)
+```
+
+The end-to-end test starts its own server and simulator on free local ports with
+discovery off and temporary session/history files, so it is safe to run while
+the real dashboard is up.
+
 ## Configuration
 
 | Env | Default | Purpose |
 |---|---|---|
 | `PORT` | `4000` | API + UI + firmware host port |
+| `HOST` | `127.0.0.1` | listen address; `0.0.0.0` for LAN access and firmware flashing |
+| `DASHBOARD_TOKEN` | generated | access key other devices must enter (see Security) |
+| `ALLOWED_HOSTS` | — | extra hostnames (comma-separated) the dashboard may be reached by |
 | `HOST` | `127.0.0.1` | bind address. Localhost by default so the dashboard isn't exposed on the LAN. Set `0.0.0.0` to open it from other devices **or to flash firmware** (the master must reach this host's `/fw`) |
 | `FIRMWARE_DIR` | auto | path to `firmware-archive` |
 | `HOST_LAN_IP` | auto | IP the masters use to pull firmware |
 | `CONTROL_PORT` | `443` | master control port (set `8443` for the sim) |
 | `CONTROL_TLS` | `1` | set `0` for the legacy plaintext (:8080) path |
+| `HISTORY` | `1` | set `0` to stop the background link-history sampler |
+| `HISTORY_INTERVAL_S` | `60` | seconds between history readings (minimum 15) |
+| `HISTORY_DAYS` | `30` | days of link history to keep |
+| `HISTORY_DIR` | `server/data` | where history and events are stored |
+| `DISCOVERY` | `1` | set `0` to skip UDP discovery (add masters by IP) |
+| `SESSIONS_FILE` | `server/.sessions.json` | where device session tokens are kept |
 
 > **Firmware flashing & the bind address:** the master pulls firmware images from this host over HTTP, so the server must be reachable from the master's network. With the default localhost bind, firmware routes are refused with a clear message; start with `HOST=0.0.0.0 npm start` when you need to flash.
+
+## History and events
+
+While the server is running and signed in to a master, it reads the link table
+once a minute (a read-only command) and stores each endpoint's link rate and
+SNR in `server/data/`. The dashboard charts 1 hour to 30 days of it and lists
+detected events: master reboots and outages, endpoints joining or leaving, and
+PoE, firmware, Ethernet and uplink changes. Nothing is recorded while the server
+is stopped.
+
+## Security
+
+- The dashboard can reboot, reset and flash hardware, so its API is locked down:
+  requests must arrive with a `Host` this machine answers to (blocks DNS
+  rebinding) and, from a browser, a same-site `Origin` (blocks other web pages
+  from driving it). Reaching it through a custom hostname or reverse proxy needs
+  `ALLOWED_HOSTS`.
+- From the host machine itself no key is needed. Any **other** device must enter
+  the access key: `DASHBOARD_TOKEN` if set, otherwise one generated into
+  `server/.dashboard-key` and printed in the startup log when `HOST` is not
+  localhost. Behind a reverse proxy every request looks local, so put your own
+  authentication in front.
+- `/fw/` is deliberately open so masters can pull firmware; it serves only the
+  public vendor images in the archive.
+- Device session tokens are stored in `server/.sessions.json` (owner-readable only).
 
 ## Safety notes
 

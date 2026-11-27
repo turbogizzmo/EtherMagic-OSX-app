@@ -1,13 +1,64 @@
 import { useEffect, useMemo, useState } from 'react';
-import { api, useDevices, type Device } from './api';
+import { api, useDevices, KEY_REQUIRED, type Device } from './api';
 import { ToastProvider } from './components/ui';
 import { MasterPanel } from './components/MasterPanel';
 
 export function App() {
   return (
     <ToastProvider>
-      <Dashboard />
+      <KeyGate>
+        <Dashboard />
+      </KeyGate>
     </ToastProvider>
+  );
+}
+
+/** When opened from another device, the server requires its access key first. */
+function KeyGate({ children }: { children: React.ReactNode }) {
+  const [needKey, setNeedKey] = useState(false);
+  const [key, setKey] = useState('');
+  const [err, setErr] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    const on = () => setNeedKey(true);
+    window.addEventListener(KEY_REQUIRED, on);
+    return () => window.removeEventListener(KEY_REQUIRED, on);
+  }, []);
+
+  if (!needKey) return <>{children}</>;
+
+  const submit = async () => {
+    setBusy(true);
+    try {
+      await api.login(key);
+      location.reload();
+    } catch (e) {
+      setErr((e as Error).message);
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="app">
+      <header className="topbar"><div className="logo">Ether<span>Magic</span> Dashboard</div></header>
+      <div className="card" style={{ maxWidth: 460, margin: '60px auto' }}>
+        <h3>Access key required</h3>
+        <p className="muted">
+          You're opening this dashboard from another device. Enter the access key shown in the server's
+          startup log (or the <span className="mono">DASHBOARD_TOKEN</span> it was started with).
+        </p>
+        <div className="row" style={{ marginTop: 12 }}>
+          <input
+            type="password" value={key} placeholder="Access key" autoFocus style={{ flex: 1 }}
+            onChange={(e) => setKey(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter' && key) submit(); }}
+          />
+          <button className="primary" disabled={busy || !key} onClick={submit}>{busy ? 'Checking…' : 'Unlock'}</button>
+        </div>
+        {err && <div className="warnbox" style={{ color: 'var(--bad)', borderColor: '#5c2222' }}>{err}</div>}
+      </div>
+    </div>
   );
 }
 
@@ -52,7 +103,7 @@ function Dashboard() {
           <h2 style={{ marginTop: 20 }}>Add by IP</h2>
           <div className="row" style={{ gap: 6 }}>
             <input placeholder="192.168.1.20" value={manualIp} onChange={(e) => setManualIp(e.target.value)} style={{ flex: 1 }} />
-            <button className="sm" onClick={() => { if (manualIp) { api.addManual(manualIp); setManualIp(''); } }}>Add</button>
+            <button className="sm" onClick={() => { if (manualIp) api.addManual(manualIp.trim()).then(() => setManualIp('')).catch((e) => alert((e as Error).message)); }}>Add</button>
           </div>
           <div className="muted" style={{ fontSize: 11, marginTop: 8 }}>Use this for a master on another subnet that discovery can’t reach.</div>
         </aside>
@@ -85,6 +136,7 @@ function DeviceRow({ d, active, onClick }: { d: Device; active?: boolean; onClic
       </div>
       {d.isMaster && d.online === false && <span className="badge">offline</span>}
       {d.isMaster && d.online !== false && d.authed && <span className="badge authed">online</span>}
+      {d.isMaster && d.online !== false && !d.authed && <span className="badge">sign in</span>}
       {d.isMaster && d.isDefaultPassword && <span className="badge default-pw">default pw</span>}
     </div>
   );

@@ -1,24 +1,23 @@
-import { useCallback, useEffect, useState } from 'react';
-import { api, type Device, type MasterInfo, type FwImage } from '../api';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { api, type Device, type MasterInfo, type FwImage, type InferredNetwork, type Condition } from '../api';
+import { HistoryCard, EventLog } from './History';
 import { useAction, Confirm, type ConfirmOpts } from './ui';
-import { EndpointCard } from './EndpointCard';
-
-function uptime(s?: number): string {
-  if (!s) return '—';
-  const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
-  return [d && `${d}d`, h && `${h}h`, `${m}m`].filter(Boolean).join(' ');
-}
+import { EndpointCard, uptime } from './EndpointCard';
+import { cmpVer, fwStatus, masterNotes, endpointNotes, FW_LABEL, type FwStatus } from '../health';
 
 export function MasterPanel({ device }: { device: Device }) {
   const run = useAction();
   const [info, setInfo] = useState<MasterInfo | null>(null);
   const [raw, setRaw] = useState<unknown>(null);
+  const [network, setNetwork] = useState<InferredNetwork | null>(null);
+  const [condition, setCondition] = useState<Condition | null>(null);
   const [password, setPassword] = useState('');
   const [authed, setAuthed] = useState(device.authed);
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [fw, setFw] = useState<FwImage[]>([]);
-  const [region, setRegion] = useState<'na' | 'eu'>('na');
+  // PIB region: follow what the master reports (plc_zone) unless the user overrides it.
+  const [regionOverride, setRegionOverride] = useState<'na' | 'eu' | null>(null);
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState('');
   const [settingPw, setSettingPw] = useState(false);
@@ -29,17 +28,26 @@ export function MasterPanel({ device }: { device: Device }) {
 
   const askConfirm = useCallback((opts: ConfirmOpts, action: () => Promise<unknown>) => setConfirm({ opts, action }), []);
 
+  // One info request at a time: a slow or offline master must not let polls pile up
+  // (each can take ~25s) or let an older reply overwrite a newer one.
+  const inFlight = useRef(false);
   const refresh = useCallback(async () => {
+    if (inFlight.current) return;
+    inFlight.current = true;
     try {
-      const { info, raw } = await api.info(device.ip);
+      const { info, raw, network, condition } = await api.info(device.ip);
+      setCondition(condition ?? null);
       setInfo(info);
       setRaw(raw);
+      setNetwork(network ?? null);
       setAuthed(true);
       setErr(null);
       setTick((t) => t + 1);
     } catch (e) {
       setErr((e as Error).message);
       if ((e as Error).message.includes('authenticated')) setAuthed(false);
+    } finally {
+      inFlight.current = false;
     }
   }, [device.ip]);
 
@@ -127,16 +135,47 @@ export function MasterPanel({ device }: { device: Device }) {
     );
   }
 
-  const cmpVer = (a: string, b: string) => {
-    const pa = a.split('.').map(Number), pb = b.split('.').map(Number);
-    for (let i = 0; i < 3; i++) if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) - (pb[i] || 0);
-    return 0;
-  };
+  const reported = info?.region?.trim().toLowerCase();
+  const detectedRegion: 'na' | 'eu' | null = reported === 'eu' ? 'eu' : reported === 'na' ? 'na' : null;
+  const region: 'na' | 'eu' = regionOverride ?? detectedRegion ?? 'na';
+  const regionNote = detectedRegion
+    ? detectedRegion === region
+      ? `The master reports region ${detectedRegion.toUpperCase()}.`
+      : `The master reports region ${detectedRegion.toUpperCase()}, but ${region.toUpperCase()} is selected.`
+    : 'The master did not report its region — make sure the selected one is right.';
+
   const latest = (p: string) =>
     fw.filter((f) => f.product === p && f.exists).sort((a, b) => cmpVer(b.version, a.version))[0];
   const switchFw = latest('ethermagic-switch-kernel');
   const bleFw = latest('ethermagic-switch-ble');
   const epFw = latest('ethermagic-endpoint-plc-fw');
+
+  // How many endpoints are behind the archived PLC firmware.
+  const eps = info?.endpoints ?? [];
+  const epBehind = eps.filter((e) => fwStatus(e.firmware, epFw?.version) === 'behind').length;
+  const epSummary = !epFw || eps.length === 0
+    ? undefined
+    : epBehind === 0 ? `all ${eps.length} up to date` : `${epBehind} of ${eps.length} behind`;
+  const notes = masterNotes(info);
+
+  // ---- condition summary: everything the master and our own readings can tell us
+  const epWarnings = eps.reduce((n, e) => n + endpointNotes(e).filter((x) => x.level === 'warn').length, 0);
+  const problems = notes.filter((n) => n.level === 'warn').length + (epWarnings > 0 ? 1 : 0) + (device.online === false ? 1 : 0);
+  const snrs = eps.map((e) => e.snr).filter((v): v is number => v !== undefined);
+  const rates = eps.map((e) => Math.min(e.linkTx ?? 0, e.linkRx ?? 0)).filter((v) => v > 0);
+  const poorLinks = eps.filter((e) => e.linkQuality === 'Poor').length;
+  const rec = condition?.recorded ?? null;
+  // "last 24h", or how long we've actually been recording if that's shorter
+  const recWindow = !rec ? '' : rec.windowHours >= 24 ? 'last 24h' : rec.windowHours >= 1 ? `last ${rec.windowHours}h` : `last ${Math.max(1, Math.round(rec.windowHours * 60))} min`;
+  const uplink = info?.ethStatus
+    ? info.ethStatus === 'On' ? `${info.ethSpeed ?? '?'} Mbps ${(info.ethDuplex ?? '').toLowerCase()} duplex` : info.ethStatus
+    : undefined;
+  // Prefer what the master's beacon reports; otherwise fall back to this host's
+  // own netmask/gateway when the master is on the same subnet.
+  const mask = device.netmask ?? network?.netmask;
+  const gw = device.gateway ?? network?.gateway;
+  const netInferred = (!device.netmask && !!network?.netmask) || (!device.gateway && !!network?.gateway);
+  const ipLine = [info?.ipMode ?? device.addressMode, gw && `gw ${gw}`, mask && `mask ${mask}`].filter(Boolean).join(' · ');
 
   return (
     <div>
@@ -160,16 +199,44 @@ export function MasterPanel({ device }: { device: Device }) {
           <button className="sm ghost" onClick={() => api.logout(device.ip).then(() => setAuthed(false))}>Sign out</button>
         </div>
 
+        {/* ---- condition ---- */}
+        <div className="cond">
+          <div className={`cond-status ${problems ? 'warn' : 'ok'}`}>
+            <span className="cond-icon">{problems ? '⚠' : '✓'}</span>
+            <div>
+              <div className="cond-title">{!info ? 'Checking…' : problems ? 'Needs attention' : 'Healthy'}</div>
+              <div className="muted" style={{ fontSize: 12 }}>
+                {!info ? '' : problems
+                  ? [notes.some((n) => n.level === 'warn') && 'uplink', epWarnings > 0 && `${epWarnings} endpoint warning${epWarnings === 1 ? '' : 's'}`, device.online === false && 'no discovery beacons'].filter(Boolean).join(' · ')
+                  : 'no warnings on the master or its endpoints'}
+              </div>
+            </div>
+          </div>
+          <Tile k="Uplink" v={uplink} sub="the master's Ethernet port" bad={notes.some((n) => n.level === 'warn')} />
+          <Tile k="Control response" v={condition ? `${condition.responseMs} ms` : undefined} sub="connect, sign-in check and reply" bad={!!condition && condition.responseMs > 2000} />
+          <Tile k="Discovery beacon" v={condition?.beaconAgeSeconds == null ? (device.manual ? 'added by IP' : undefined) : `${condition.beaconAgeSeconds}s ago`} sub="expected every few seconds" bad={device.online === false} />
+          <Tile k="Powerline network" v={eps.length ? `${eps.length} endpoint${eps.length === 1 ? '' : 's'}` : info ? 'no endpoints' : undefined}
+            sub={snrs.length ? `weakest SNR ${Math.min(...snrs)} dB · slowest link ${rates.length ? Math.min(...rates) : 0} Mbps${poorLinks ? ` · ${poorLinks} rated Poor` : ''}` : undefined} bad={poorLinks > 0} />
+          <Tile k="Answered checks" v={rec ? (rec.answeredPct === null ? 'collecting…' : `${rec.answeredPct}%`) : undefined}
+            sub={rec ? `of once-a-minute checks, ${recWindow}` : 'history recording is off'} bad={!!rec && rec.answeredPct !== null && rec.answeredPct < 99} />
+          <Tile k="Reboots / outages" v={rec ? `${rec.reboots} / ${rec.outages}` : undefined}
+            sub={rec ? `${recWindow}${rec.endpointDrops ? ` · ${rec.endpointDrops} endpoint drop${rec.endpointDrops === 1 ? '' : 's'}` : ''}` : undefined} bad={!!rec && (rec.reboots > 0 || rec.outages > 0)} />
+          <Tile k="Uptime" v={uptime(info?.uptimeSeconds)} sub={info?.uptimeSeconds ? `since ${new Date(Date.now() - info.uptimeSeconds * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}` : undefined} />
+        </div>
+
         <div className="grid-info" style={{ marginTop: 16 }}>
           <Info k="Model" v={info?.model || device.model} />
           <Info k="Firmware" v={info?.firmware || device.firmware} />
           <Info k="BLE firmware" v={info?.bleFirmware} />
           <Info k="Region" v={info?.region} />
           <Info k="MAC" v={info?.mac || device.wifimac} mono />
-          <Info k="Ethernet" v={info?.ethStatus ? `${info.ethStatus}${info.ethSpeed ? ` · ${info.ethSpeed}M` : ''}${info.ethDuplex ? ` ${info.ethDuplex}` : ''}` : undefined} />
-          <Info k="Uptime" v={uptime(info?.uptimeSeconds)} />
-          <Info k="Endpoints" v={info ? String(info.endpoints.length) : '—'} />
+          <Info k="Addressing" v={ipLine || undefined} hint={netInferred ? 'gateway and mask from this computer’s network — the master doesn’t report them' : undefined} wide={netInferred} />
+          <Info k="Hardware rev" v={info?.hwRev} />
+          <Info k="BLE MAC" v={info?.bleMac?.toUpperCase()} mono />
+          <Info k="PLC chipset fw" v={info?.plcVersion} mono small />
         </div>
+
+        {notes.map((n) => <div key={n.text} className={`note ${n.level}`}>{n.level === 'warn' ? '⚠ ' : ''}{n.text}</div>)}
 
         <div className="row" style={{ marginTop: 16, gap: 8 }}>
           <button className="sm" onClick={() => { setNameDraft(info?.name || ''); setEditingName(true); }}>Rename</button>
@@ -222,9 +289,13 @@ export function MasterPanel({ device }: { device: Device }) {
           </div>
         )}
         {info?.endpoints.map((ep) => (
-          <EndpointCard key={ep.mac} ip={device.ip} ep={ep} onChanged={refresh} askConfirm={askConfirm} tick={tick} tuning={tuning} />
+          <EndpointCard key={ep.mac} ip={device.ip} ep={ep} latestFw={epFw?.version} onChanged={refresh} askConfirm={askConfirm} tick={tick} tuning={tuning} region={region} regionNote={regionNote} />
         ))}
       </div>
+
+      {/* ---- history ---- */}
+      <HistoryCard ip={device.ip} />
+      <EventLog ip={device.ip} />
 
       {/* ---- firmware / support ---- */}
       <div className="card">
@@ -235,26 +306,29 @@ export function MasterPanel({ device }: { device: Device }) {
         <FwRow
           label="Switch (master) firmware"
           current={info?.firmware}
+          status={fwStatus(info?.firmware, switchFw?.version)}
           image={switchFw}
           onUpgrade={() => askConfirm({ title: 'Upgrade switch firmware?', body: `Flashes ${switchFw?.version} to the master.`, warn: 'Do not power off the master during the upgrade.', confirmWord: 'UPGRADE', confirmLabel: 'Flash firmware', danger: true }, () => api.fwUpgrade(device.ip))}
         />
         <FwRow
           label="Switch BLE firmware"
           current={info?.bleFirmware}
+          status={fwStatus(info?.bleFirmware, bleFw?.version)}
           image={bleFw}
           onUpgrade={() => askConfirm({ title: 'Upgrade BLE firmware?', body: `Flashes BLE ${bleFw?.version} to the master.`, confirmWord: 'UPGRADE', confirmLabel: 'Flash BLE', danger: true }, () => api.btUpgrade(device.ip))}
         />
         <FwRow
           label={`All endpoints (PLC + ${region.toUpperCase()} PIB)`}
-          current={epFw ? `target ${epFw.version}` : undefined}
+          current={epSummary}
+          status={epSummary ? (epBehind === 0 ? 'current' : 'behind') : null}
           image={epFw}
           extra={
-            <select value={region} onChange={(e) => setRegion(e.target.value as 'na' | 'eu')}>
+            <select value={region} onChange={(e) => setRegionOverride(e.target.value as 'na' | 'eu')} title={regionNote}>
               <option value="na">North America PIB</option>
               <option value="eu">Europe PIB</option>
             </select>
           }
-          onUpgrade={() => askConfirm({ title: 'Upgrade all endpoints?', body: `Flashes PLC firmware ${epFw?.version} and the ${region.toUpperCase()} PIB to every paired endpoint.`, warn: 'The PIB sets radio-emission parameters — pick the region that matches where these units operate. A failed flash can brick an endpoint.', confirmWord: 'UPGRADE', confirmLabel: 'Flash all endpoints', danger: true }, () => api.epUpgradeAll(device.ip, region))}
+          onUpgrade={() => askConfirm({ title: 'Upgrade all endpoints?', body: `Flashes PLC firmware ${epFw?.version} and the ${region.toUpperCase()} PIB to every paired endpoint.`, warn: `${regionNote} The PIB sets radio-emission parameters — the region must match where these units operate. A failed flash can brick an endpoint.`, confirmWord: 'UPGRADE', confirmLabel: 'Flash all endpoints', danger: true }, () => api.epUpgradeAll(device.ip, region))}
         />
       </div>
 
@@ -280,24 +354,40 @@ export function MasterPanel({ device }: { device: Device }) {
   );
 }
 
-function Info({ k, v, mono }: { k: string; v?: string; mono?: boolean }) {
+function Tile({ k, v, sub, bad }: { k: string; v?: string; sub?: string; bad?: boolean }) {
   return (
-    <div className="kv">
+    <div className={`tile ${bad ? 'bad' : ''}`}>
       <div className="k">{k}</div>
-      <div className={`v ${mono ? 'mono' : ''}`}>{v || '—'}</div>
+      <div className="v">{bad && <span className="tile-flag">⚠ </span>}{v || '—'}</div>
+      {sub && <div className="s">{sub}</div>}
+    </div>
+  );
+}
+
+function Info({ k, v, mono, small, hint, wide }: { k: string; v?: string; mono?: boolean; small?: boolean; hint?: string; wide?: boolean }) {
+  return (
+    <div className="kv" style={small || wide ? { gridColumn: 'span 2' } : undefined}>
+      <div className="k">{k}</div>
+      <div className={`v ${mono ? 'mono' : ''} ${small ? 'small' : ''}`}>{v || '—'}</div>
+      {hint && <div className="muted" style={{ fontSize: 11, marginTop: 2 }}>{hint}</div>}
     </div>
   );
 }
 
 function FwRow({
-  label, current, image, onUpgrade, extra,
+  label, current, status, image, onUpgrade, extra,
 }: {
-  label: string; current?: string; image?: FwImage; onUpgrade: () => void; extra?: React.ReactNode;
+  label: string; current?: string; status?: FwStatus | null; image?: FwImage; onUpgrade: () => void; extra?: React.ReactNode;
 }) {
+  // Say what the button will actually do relative to what is running.
+  const verb = status === 'current' ? 'Reflash' : status === 'ahead' ? 'Downgrade to' : 'Flash';
   return (
     <div className="row between" style={{ padding: '10px 0', borderTop: '1px solid var(--border)' }}>
       <div>
-        <div style={{ fontWeight: 600 }}>{label}</div>
+        <div style={{ fontWeight: 600 }}>
+          {label}
+          {status && <span className={`pill ${status === 'current' ? 'on' : 'warn'}`} style={{ marginLeft: 8, fontWeight: 400 }}>{FW_LABEL[status]}</span>}
+        </div>
         <div className="muted" style={{ fontSize: 12 }}>
           {current ? `current: ${current} · ` : ''}
           {image ? `archive: ${image.version}` : 'not in archive'}
@@ -305,7 +395,7 @@ function FwRow({
       </div>
       <div className="row" style={{ gap: 8 }}>
         {extra}
-        <button className="sm" disabled={!image} onClick={onUpgrade}>Flash {image?.version ?? ''}</button>
+        <button className="sm" disabled={!image} onClick={onUpgrade}>{verb} {image?.version ?? ''}</button>
       </div>
     </div>
   );

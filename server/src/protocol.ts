@@ -252,10 +252,14 @@ export function parseBeacon(buf: Buffer, fromIp: string): DiscoveredDevice | nul
 
   const d: DiscoveredDevice = { ip: fromIp, isMaster: false, lastSeen: Date.now() };
 
+  const end = total + 4;
   let i = 4;
-  while (i < total + 4) {
+  while (i < end) {
+    // Malformed/truncated TLV: keep what parsed so far rather than throwing.
+    if (i + 3 > end) break;
     const type = buf[i];
     const len = buf.readUInt16BE(i + 1);
+    if (i + 3 + len > end) break;
     const val = buf.subarray(i + 3, i + 3 + len);
     switch (type) {
       case TLV.HWADDR:
@@ -265,7 +269,7 @@ export function parseBeacon(buf: Buffer, fromIp: string): DiscoveredDevice | nul
         d.ethmac = macStr(val).substring(0, 17);
         break;
       case TLV.UPTIME:
-        d.uptimeSeconds = val.readUIntBE(0, val.length);
+        if (val.length >= 1 && val.length <= 6) d.uptimeSeconds = val.readUIntBE(0, val.length);
         break;
       case TLV.HOSTNAME:
         d.hostname = val.toString('utf8').trim();
@@ -301,7 +305,7 @@ export function parseBeacon(buf: Buffer, fromIp: string): DiscoveredDevice | nul
         d.gateway = ipStr(val);
         break;
       case TLV.IS_DEFAULT_PASSWORD:
-        d.isDefaultPassword = val[0] !== 0;
+        if (len >= 1) d.isDefaultPassword = val[0] !== 0;
         break;
     }
     i += 3 + len;

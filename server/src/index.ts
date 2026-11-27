@@ -6,8 +6,9 @@ import fastifyStatic from '@fastify/static';
 import { WebSocketServer } from 'ws';
 import fs from 'node:fs';
 import path from 'node:path';
+import net from 'node:net';
 import { DiscoveryService } from './discovery.js';
-import { sendCommand, authenticate, type SendOptions } from './control.js';
+import { sendCommand, authenticate, commandFailure, deviceRejected, type SendOptions } from './control.js';
 import { loadCatalog, lanAddress } from './firmware.js';
 import {
   setToken,
@@ -18,6 +19,9 @@ import {
   normalizeSlaveTable,
 } from './masters.js';
 import { Poe, type Cmd, type CmdParams } from './protocol.js';
+import { evaluate, keyMatches, sessionCookie, accessKey } from './security.js';
+import { HistoryStore, startSampler } from './history.js';
+import { inferNetwork } from './network.js';
 
 const PORT = Number(process.env.PORT ?? 4000);
 // Bind to localhost by default so the dashboard isn't exposed on the LAN.
@@ -38,6 +42,42 @@ const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? 'info' } });
 const discovery = new DiscoveryService();
 let catalog = loadCatalog();
 
+// Link history + event log (set HISTORY=0 to turn the background sampler off).
+const historyEnabled = process.env.HISTORY !== '0' && process.env.HISTORY !== 'false';
+const HISTORY_INTERVAL_MS = Math.max(15, Number(process.env.HISTORY_INTERVAL_S ?? 60) || 60) * 1000;
+const history = new HistoryStore(
+  process.env.HISTORY_DIR ?? path.resolve(import.meta.dirname, '../data'),
+  Math.max(1, Number(process.env.HISTORY_DAYS ?? 30) || 30),
+);
+
+// --- access control for the dashboard itself (see security.ts) --------------
+app.addHook('onRequest', async (req, reply) => {
+  const denied = evaluate({ url: req.url, headers: req.headers, remoteAddress: req.socket.remoteAddress });
+  if (denied) return reply.code(denied.status).send(denied.body);
+});
+
+// Only talk to devices we actually know about: the :ip in a route decides where
+// the server opens a control connection (and sends the password), so it must be
+// an IP literal that discovery heard, the user added, or we hold a session for.
+const MAC_RE = /^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$/;
+app.addHook('preHandler', async (req, reply) => {
+  const { ip, mac } = (req.params ?? {}) as { ip?: string; mac?: string };
+  if (ip !== undefined) {
+    if (!net.isIPv4(ip)) return reply.code(400).send({ error: 'invalid device address' });
+    if (!discovery.knows(ip) && !isAuthed(ip)) return reply.code(404).send({ error: 'unknown device — discover it or add it by IP first' });
+  }
+  if (mac !== undefined && !MAC_RE.test(mac)) return reply.code(400).send({ error: 'invalid endpoint MAC' });
+});
+
+app.post<{ Body: { key?: string } }>('/api/login', async (req, reply) => {
+  if (!keyMatches(req.body?.key)) {
+    await new Promise((r) => setTimeout(r, 400));
+    return reply.code(401).send({ ok: false, error: 'wrong access key' });
+  }
+  reply.header('set-cookie', sessionCookie());
+  return { ok: true };
+});
+
 // --- firmware file host: masters pull images from here ---------------------
 if (fs.existsSync(catalog.dir)) {
   app.register(fastifyStatic, { root: catalog.dir, prefix: '/fw/', decorateReply: false });
@@ -57,15 +97,31 @@ if (fs.existsSync(webDist)) {
 }
 
 // --- helpers ---------------------------------------------------------------
+const deviceList = () => discovery.list().map((d) => ({ ...d, authed: isAuthed(d.ip) }));
+/** Push the device list to every open dashboard (assigned once the WebSocket server is up). */
+let broadcastDevices: () => void = () => {};
+
 async function cmd(ip: string, c: Cmd, params: CmdParams = {}) {
   return sendCommand(ip, c, params, getToken(ip), controlOpts());
+}
+
+/**
+ * Run a control command and only report success when the device confirmed it.
+ * An unreachable master or a non-success status becomes a 502 with the reason,
+ * so the UI never shows "done" for a command that did not apply.
+ */
+async function exec(reply: any, ip: string, c: Cmd, params: CmdParams = {}) {
+  const res = await cmd(ip, c, params);
+  const failure = commandFailure(res);
+  if (failure) return reply.code(502).send({ ok: false, error: failure, raw: res.raw });
+  return res;
 }
 
 // --- discovery -------------------------------------------------------------
 app.get('/api/health', async () => ({ ok: true, firmwareDir: catalog.dir, lan: lanAddress() }));
 
 app.get('/api/devices', async () => {
-  return discovery.list().map((d) => ({ ...d, authed: isAuthed(d.ip) }));
+  return deviceList();
 });
 
 app.post('/api/discover/probe', async () => {
@@ -73,8 +129,10 @@ app.post('/api/discover/probe', async () => {
   return { ok: true };
 });
 
-app.post<{ Body: { ip: string } }>('/api/discover/manual', async (req) => {
-  discovery.addManual(req.body.ip);
+app.post<{ Body: { ip: string } }>('/api/discover/manual', async (req, reply) => {
+  const ip = typeof req.body?.ip === 'string' ? req.body.ip.trim() : '';
+  if (!net.isIPv4(ip)) return reply.code(400).send({ error: 'enter an IPv4 address, e.g. 192.168.1.20' });
+  discovery.addManual(ip);
   return { ok: true };
 });
 
@@ -83,15 +141,19 @@ app.post<{ Params: { ip: string }; Body: { password: string } }>(
   '/api/masters/:ip/auth',
   async (req, reply) => {
     const { ip } = req.params;
-    const token = await authenticate(ip, req.body.password, controlOpts());
-    if (!token) return reply.code(401).send({ ok: false, error: 'authentication failed' });
+    if (typeof req.body?.password !== 'string') return reply.code(400).send({ ok: false, error: 'password required' });
+    const { token, unreachable } = await authenticate(ip, req.body.password, controlOpts());
+    if (unreachable) return reply.code(502).send({ ok: false, error: `could not reach the master: ${unreachable}` });
+    if (!token) return reply.code(401).send({ ok: false, error: 'wrong password' });
     setToken(ip, token);
+    broadcastDevices();
     return { ok: true };
   },
 );
 
 app.post<{ Params: { ip: string } }>('/api/masters/:ip/logout', async (req) => {
   clearToken(req.params.ip);
+  broadcastDevices();
   return { ok: true };
 });
 
@@ -101,17 +163,23 @@ app.post<{ Params: { ip: string }; Body: { password: string } }>(
   '/api/masters/:ip/setup',
   async (req, reply) => {
     const { ip } = req.params;
-    const { password } = req.body;
-    if (!password) return reply.code(400).send({ ok: false, error: 'password required' });
+    const password = req.body?.password;
+    if (!password || typeof password !== 'string') return reply.code(400).send({ ok: false, error: 'password required' });
     const set = await sendCommand<Record<string, any>>(ip, 'mstrsetpwd', { password }, '', controlOpts());
     if (process.env.DEBUG_AUTH) app.log.info(`[setup] ${ip} mstrsetpwd raw=${JSON.stringify(set.raw)} err=${set.error ?? ''}`);
     const status = String(set.json?.status ?? '').toLowerCase();
     if (!set.ok || (status && status !== 'success' && status !== 'ok')) {
       return reply.code(502).send({ ok: false, error: set.error || `device returned: ${set.raw || 'no response'}` });
     }
-    const token = await authenticate(ip, password, controlOpts());
-    if (!token) return reply.code(502).send({ ok: false, error: 'password set, but authentication afterward failed' });
+    const { token, unreachable } = await authenticate(ip, password, controlOpts());
+    if (!token) {
+      return reply.code(502).send({
+        ok: false,
+        error: unreachable ? `password set, but the master then became unreachable: ${unreachable}` : 'password set, but signing in with it afterward failed',
+      });
+    }
     setToken(ip, token);
+    broadcastDevices();
     return { ok: true };
   },
 );
@@ -120,17 +188,42 @@ app.post<{ Params: { ip: string }; Body: { password: string } }>(
 app.get<{ Params: { ip: string } }>('/api/masters/:ip/info', async (req, reply) => {
   const { ip } = req.params;
   if (!isAuthed(ip)) return reply.code(401).send({ error: 'not authenticated' });
+  const started = performance.now();
   const res = await cmd(ip, 'mstrinfo');
-  if (!res.ok) return reply.code(502).send({ error: res.error });
+  const responseMs = Math.round(performance.now() - started);
+  if (deviceRejected(res)) {
+    // The master answered but refused mstrinfo: the saved session token is no
+    // longer valid (e.g. after a reboot or password change). Drop it so the UI
+    // asks for the password instead of rendering an empty master.
+    clearToken(ip);
+    broadcastDevices();
+    return reply.code(401).send({ error: `not authenticated — the master rejected the saved session (${commandFailure(res)})` });
+  }
+  const failure = commandFailure(res);
+  if (failure) return reply.code(502).send({ error: failure });
   const info = normalizeInfo(res.json);
   // Endpoints live in plclinkquality's slv_table, not mstrinfo.
   const lq = await cmd(ip, 'plclinkquality');
   if (lq.ok && lq.json) info.endpoints = normalizeSlaveTable(lq.json);
-  return { info, raw: res.json ?? res.raw, linkRaw: lq.json };
+  const mac = history.macFor(ip);
+  const beacon = discovery.list().find((d) => d.ip === ip && !d.manual);
+  return {
+    info,
+    raw: res.json ?? res.raw,
+    linkRaw: lq.json,
+    network: await inferNetwork(ip),
+    condition: {
+      // connect + TLS handshake + command + reply, as measured from this host
+      responseMs,
+      beaconAgeSeconds: beacon ? Math.round((Date.now() - beacon.lastSeen) / 1000) : null,
+      recorded: historyEnabled && mac ? history.condition(mac, HISTORY_INTERVAL_MS) : null,
+    },
+  };
 });
 
 app.get<{ Params: { ip: string } }>('/api/masters/:ip/linkquality', async (req, reply) => {
   const { ip } = req.params;
+  if (!isAuthed(ip)) return reply.code(401).send({ error: 'not authenticated' });
   const res = await cmd(ip, 'plclinkquality');
   if (!res.ok) return reply.code(502).send({ error: res.error });
   return { raw: res.json ?? res.raw };
@@ -146,6 +239,30 @@ app.post<{ Params: { ip: string; mac: string } }>(
     return { raw: res.json ?? res.raw };
   },
 );
+
+// --- history ---------------------------------------------------------------
+const RANGE_HOURS = [1, 6, 24, 168, 720];
+
+app.get<{ Params: { ip: string }; Querystring: { hours?: string } }>('/api/masters/:ip/history', async (req, reply) => {
+  const { ip } = req.params;
+  if (!isAuthed(ip)) return reply.code(401).send({ error: 'not authenticated' });
+  const asked = Number(req.query.hours ?? 24);
+  const hours = RANGE_HOURS.includes(asked) ? asked : 24;
+  const to = Date.now();
+  const from = to - hours * 3_600_000;
+  const mac = history.macFor(ip);
+  const base = { enabled: historyEnabled, intervalSeconds: HISTORY_INTERVAL_MS / 1000, retentionDays: history.retentionDays, hours };
+  if (!mac) return { ...base, from, to, bucketMs: HISTORY_INTERVAL_MS, endpoints: [] };
+  return { ...base, ...history.query(mac, from, to, 240, HISTORY_INTERVAL_MS) };
+});
+
+app.get<{ Params: { ip: string }; Querystring: { limit?: string } }>('/api/masters/:ip/events', async (req, reply) => {
+  const { ip } = req.params;
+  if (!isAuthed(ip)) return reply.code(401).send({ error: 'not authenticated' });
+  const limit = Math.min(500, Math.max(1, Number(req.query.limit ?? 100) || 100));
+  const mac = history.macFor(ip);
+  return { enabled: historyEnabled, events: mac ? history.events(mac, limit) : [] };
+});
 
 // --- control: master -------------------------------------------------------
 function guard(req: any, reply: any): boolean {
@@ -171,18 +288,19 @@ app.post<{ Params: { ip: string }; Body: { name: string } }>(
   '/api/masters/:ip/name',
   async (req, reply) => {
     if (!guard(req, reply)) return;
-    return cmd(req.params.ip, 'mstrsetname', { name: req.body.name });
+    if (typeof req.body?.name !== 'string') return reply.code(400).send({ error: 'name required' });
+    return exec(reply, req.params.ip, 'mstrsetname', { name: req.body.name });
   },
 );
 
 app.post<{ Params: { ip: string } }>('/api/masters/:ip/locate', async (req, reply) => {
   if (!guard(req, reply)) return;
-  return cmd(req.params.ip, 'mstrlocate');
+  return exec(reply, req.params.ip, 'mstrlocate');
 });
 
 app.post<{ Params: { ip: string } }>('/api/masters/:ip/reset', async (req, reply) => {
   if (!guard(req, reply)) return;
-  return cmd(req.params.ip, 'mstrreset');
+  return exec(reply, req.params.ip, 'mstrreset');
 });
 
 app.post<{ Params: { ip: string }; Body: { confirm?: string } }>(
@@ -190,20 +308,21 @@ app.post<{ Params: { ip: string }; Body: { confirm?: string } }>(
   async (req, reply) => {
     if (!guard(req, reply)) return;
     if (req.body?.confirm !== 'FACTORY') return reply.code(400).send({ error: 'confirmation required' });
-    return cmd(req.params.ip, 'mstrfactory');
+    return exec(reply, req.params.ip, 'mstrfactory');
   },
 );
 
 app.post<{ Params: { ip: string } }>('/api/masters/:ip/pair', async (req, reply) => {
   if (!guard(req, reply)) return;
-  return cmd(req.params.ip, 'mstrpair');
+  return exec(reply, req.params.ip, 'mstrpair');
 });
 
 app.post<{ Params: { ip: string }; Body: { password: string } }>(
   '/api/masters/:ip/password',
   async (req, reply) => {
     if (!guard(req, reply)) return;
-    return cmd(req.params.ip, 'mstrsetpwd', { password: req.body.password });
+    if (!req.body?.password || typeof req.body.password !== 'string') return reply.code(400).send({ error: 'password required' });
+    return exec(reply, req.params.ip, 'mstrsetpwd', { password: req.body.password });
   },
 );
 
@@ -211,8 +330,22 @@ app.post<{ Params: { ip: string }; Body: { on: boolean } }>(
   '/api/masters/:ip/leds',
   async (req, reply) => {
     if (!guard(req, reply)) return;
-    // All-LED on/off is addressed per endpoint; apply across known endpoints.
-    return cmd(req.params.ip, req.body.on ? 'slvallledon' : 'slvallledoff', {});
+    // "All LEDs" means all LEDs of ONE endpoint: the legacy app sends the command
+    // once per endpoint with its slvmac. Apply it across the master's endpoints.
+    const ip = req.params.ip;
+    const lq = await cmd(ip, 'plclinkquality');
+    const lqFailure = commandFailure(lq);
+    if (lqFailure) return reply.code(502).send({ ok: false, error: lqFailure });
+    const endpoints = normalizeSlaveTable(lq.json).filter((e) => e.mac);
+    if (endpoints.length === 0) return reply.code(409).send({ ok: false, error: 'this master has no endpoints' });
+    const c: Cmd = req.body?.on ? 'slvallledon' : 'slvallledoff';
+    const failed: string[] = [];
+    for (const e of endpoints) {
+      const failure = commandFailure(await cmd(ip, c, { slvmac: e.mac }));
+      if (failure) failed.push(`${e.name || e.mac}: ${failure}`);
+    }
+    if (failed.length) return reply.code(502).send({ ok: false, error: `LED command failed for ${failed.join('; ')}` });
+    return { ok: true, endpoints: endpoints.length };
   },
 );
 
@@ -221,7 +354,8 @@ app.post<{ Params: { ip: string; mac: string }; Body: { name: string } }>(
   '/api/masters/:ip/endpoints/:mac/name',
   async (req, reply) => {
     if (!guard(req, reply)) return;
-    return cmd(req.params.ip, 'slvsetname', { slvmac: req.params.mac, name: req.body.name });
+    if (typeof req.body?.name !== 'string') return reply.code(400).send({ error: 'name required' });
+    return exec(reply, req.params.ip, 'slvsetname', { slvmac: req.params.mac, name: req.body.name });
   },
 );
 
@@ -229,8 +363,12 @@ app.post<{ Params: { ip: string; mac: string }; Body: { poe: number } }>(
   '/api/masters/:ip/endpoints/:mac/poe',
   async (req, reply) => {
     if (!guard(req, reply)) return;
-    const poe = [Poe.OFF, Poe.V24, Poe.V48].includes(req.body.poe as any) ? (req.body.poe as any) : Poe.OFF;
-    return cmd(req.params.ip, 'slvsetpoe', { slvmac: req.params.mac, poe });
+    const poe = req.body?.poe as any;
+    // Never guess a PoE setting: an unknown value must not silently cut power.
+    if (![Poe.OFF, Poe.V24, Poe.V48].includes(poe)) {
+      return reply.code(400).send({ error: 'poe must be 0 (off), 1 (24V) or 2 (48V)' });
+    }
+    return exec(reply, req.params.ip, 'slvsetpoe', { slvmac: req.params.mac, poe });
   },
 );
 
@@ -238,7 +376,7 @@ app.post<{ Params: { ip: string; mac: string } }>(
   '/api/masters/:ip/endpoints/:mac/locate',
   async (req, reply) => {
     if (!guard(req, reply)) return;
-    return cmd(req.params.ip, 'slvlocate', { slvmac: req.params.mac });
+    return exec(reply, req.params.ip, 'slvlocate', { slvmac: req.params.mac });
   },
 );
 
@@ -246,7 +384,7 @@ app.post<{ Params: { ip: string; mac: string } }>(
   '/api/masters/:ip/endpoints/:mac/reset',
   async (req, reply) => {
     if (!guard(req, reply)) return;
-    return cmd(req.params.ip, 'slvreset', { slvmac: req.params.mac });
+    return exec(reply, req.params.ip, 'slvreset', { slvmac: req.params.mac });
   },
 );
 
@@ -255,7 +393,7 @@ app.post<{ Params: { ip: string; mac: string }; Body: { confirm?: string } }>(
   async (req, reply) => {
     if (!guard(req, reply)) return;
     if (req.body?.confirm !== 'FACTORY') return reply.code(400).send({ error: 'confirmation required' });
-    return cmd(req.params.ip, 'slvfactory', { slvmac: req.params.mac });
+    return exec(reply, req.params.ip, 'slvfactory', { slvmac: req.params.mac });
   },
 );
 
@@ -287,7 +425,7 @@ app.post<{ Params: { ip: string }; Body: { confirm?: string } }>(
     if (firmwareBlocked(reply)) return;
     const img = imageUrl('ethermagic-switch-kernel');
     if (!img) return reply.code(404).send({ error: 'switch firmware image not available in archive' });
-    return cmd(req.params.ip, 'mstrfwupgrade', { imgLink: img.url, md5sum: img.md5 });
+    return exec(reply, req.params.ip, 'mstrfwupgrade', { imgLink: img.url, md5sum: img.md5 });
   },
 );
 
@@ -299,7 +437,7 @@ app.post<{ Params: { ip: string }; Body: { confirm?: string } }>(
     if (firmwareBlocked(reply)) return;
     const img = imageUrl('ethermagic-switch-ble');
     if (!img) return reply.code(404).send({ error: 'switch BLE firmware not available in archive' });
-    return cmd(req.params.ip, 'mstrbtupgrade', { imgLink: img.url, md5sum: img.md5 });
+    return exec(reply, req.params.ip, 'mstrbtupgrade', { imgLink: img.url, md5sum: img.md5 });
   },
 );
 
@@ -313,7 +451,7 @@ app.post<{ Params: { ip: string }; Body: { region: 'na' | 'eu'; confirm?: string
     const pib = imageUrl(req.body.region === 'eu' ? 'ethermagic-endpoint-plc-eu-pib' : 'ethermagic-endpoint-plc-na-pib');
     if (!nvm || !pib) return reply.code(404).send({ error: 'endpoint firmware/PIB not available in archive' });
     const ver = catalog.latest['ethermagic-endpoint-plc-fw']?.version;
-    return cmd(req.params.ip, 'slvfwupgradeall', { plcVersion: ver, plcLink: nvm.url, pibLink: pib.url });
+    return exec(reply, req.params.ip, 'slvfwupgradeall', { plcVersion: ver, plcLink: nvm.url, pibLink: pib.url });
   },
 );
 
@@ -326,31 +464,61 @@ app.post<{ Params: { ip: string; mac: string }; Body: { region: 'na' | 'eu'; con
     const nvm = imageUrl('ethermagic-endpoint-plc-fw');
     const pib = imageUrl(req.body.region === 'eu' ? 'ethermagic-endpoint-plc-eu-pib' : 'ethermagic-endpoint-plc-na-pib');
     if (!nvm || !pib) return reply.code(404).send({ error: 'endpoint firmware/PIB not available in archive' });
-    return cmd(req.params.ip, 'slvfwupgrade', { slvmac: req.params.mac, plcLink: nvm.url, pibLink: pib.url });
+    return exec(reply, req.params.ip, 'slvfwupgrade', { slvmac: req.params.mac, plcLink: nvm.url, pibLink: pib.url });
   },
 );
 
 // --- websocket: live device table ------------------------------------------
 async function start() {
   await app.ready();
-  const wss = new WebSocketServer({ server: app.server, path: '/ws' });
+  const wss = new WebSocketServer({
+    server: app.server,
+    path: '/ws',
+    // Same host / origin / access-key rules as the HTTP API.
+    verifyClient: (info, done) => {
+      const denied = evaluate({ url: info.req.url ?? '/ws', headers: info.req.headers, remoteAddress: info.req.socket.remoteAddress });
+      if (denied) done(false, denied.status, denied.body.error);
+      else done(true);
+    },
+  });
   const broadcast = (type: string, payload: unknown) => {
     const msg = JSON.stringify({ type, payload });
     for (const client of wss.clients) if (client.readyState === client.OPEN) client.send(msg);
   };
-  discovery.on('device', () => broadcast('devices', discovery.list().map((d) => ({ ...d, authed: isAuthed(d.ip) }))));
-  discovery.on('removed', () => broadcast('devices', discovery.list().map((d) => ({ ...d, authed: isAuthed(d.ip) }))));
+  broadcastDevices = () => broadcast('devices', deviceList());
+  discovery.on('device', broadcastDevices);
   wss.on('connection', (ws) => {
-    ws.send(JSON.stringify({ type: 'devices', payload: discovery.list().map((d) => ({ ...d, authed: isAuthed(d.ip) })) }));
+    ws.send(JSON.stringify({ type: 'devices', payload: deviceList() }));
   });
 
   discovery.on('error', (e) => app.log.warn({ err: String(e) }, 'discovery error'));
-  discovery.start();
+  // Masters we are signed in to stay listed across a restart, shown offline until heard.
+  for (const k of history.known()) if (isAuthed(k.ip)) discovery.seed(k.ip, k.mac, k.name, k.fw);
+
+  // DISCOVERY=0 skips the UDP listener (masters are then added by IP); used by the tests.
+  if (process.env.DISCOVERY !== '0') discovery.start();
+
+  if (historyEnabled) {
+    // Read-only background sampling of signed-in masters. plclinkquality carries
+    // the master's own fields plus the endpoint table, so one command per round.
+    startSampler({
+      store: history,
+      intervalMs: HISTORY_INTERVAL_MS,
+      targets: () => discovery.list().filter((d) => d.isMaster && isAuthed(d.ip)).map((d) => d.ip),
+      read: async (ip) => {
+        const res = await sendCommand(ip, 'plclinkquality', {}, getToken(ip), { ...controlOpts(), retries: 1, timeoutMs: 5000 });
+        return commandFailure(res) ? null : res.json;
+      },
+      log: (m) => app.log.info(m),
+    });
+  }
 
   await app.listen({ port: PORT, host: HOST });
   app.log.info(`EtherMagic Dashboard on http://localhost:${PORT} (bound to ${HOST})  (firmware archive: ${catalog.dir})`);
   if (boundToLocalhost) {
     app.log.info('Bound to localhost — not reachable from other devices. Set HOST=0.0.0.0 for LAN access or to flash firmware.');
+  } else {
+    app.log.info(`Reachable from the LAN. Other devices must enter this access key to use the dashboard: ${accessKey()}`);
   }
 }
 

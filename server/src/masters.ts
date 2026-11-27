@@ -9,7 +9,7 @@ import { linkQualityStatus, snrQuality } from './protocol.js';
 
 // Persist device session tokens so a server restart doesn't log the user out.
 // (These are the user's own LAN-device tokens; the file is gitignored.)
-const STORE = path.join(import.meta.dirname, '..', '.sessions.json');
+const STORE = process.env.SESSIONS_FILE ?? path.join(import.meta.dirname, '..', '.sessions.json');
 const tokens = new Map<string, string>();
 try {
   const j = JSON.parse(fs.readFileSync(STORE, 'utf8'));
@@ -17,9 +17,16 @@ try {
 } catch {
   /* no stored sessions yet */
 }
+try {
+  fs.chmodSync(STORE, 0o600); // tighten a file written by an older version
+} catch {
+  /* nothing stored yet */
+}
 function persist(): void {
   try {
-    fs.writeFileSync(STORE, JSON.stringify(Object.fromEntries(tokens)));
+    // Device session tokens: readable by the owner only.
+    fs.writeFileSync(STORE, JSON.stringify(Object.fromEntries(tokens)), { mode: 0o600 });
+    fs.chmodSync(STORE, 0o600);
   } catch {
     /* best effort */
   }
@@ -60,6 +67,11 @@ export interface Endpoint {
   ethSpeed?: string;
   ethDuplex?: string;
   fwUpgrading?: boolean;
+  /** MAC of the device plugged into the endpoint's Ethernet port, when the master knows it */
+  attachedMac?: string;
+  totalPackets?: number;
+  bleVersion?: string;
+  uptimeSeconds?: number;
   online?: boolean;
   id?: number;
   raw?: unknown;
@@ -90,6 +102,7 @@ export function normalizeSlaveTable(raw: any): Endpoint[] {
       name: firstKey<string>(e, ['name', 'device_name']),
       poeVolts: volts,
       poe: Math.round(volts / 24), // 0/24/48 -> 0/1/2 command code
+      // Anything in the master's slv_table has joined its powerline network.
       paired: true,
       firmware: firstKey<string>(e, ['sw_ver', 'plc-version']),
       plcVersion: firstKey<string>(e, ['plc_version']),
@@ -104,7 +117,12 @@ export function normalizeSlaveTable(raw: any): Endpoint[] {
       ethSpeed: firstKey<string>(e, ['espeed']),
       ethDuplex: firstKey<string>(e, ['eduplex']),
       fwUpgrading: num(firstKey(e, ['fw_upgrading'])) === 1,
-      online: true,
+      attachedMac: firstKey<string>(e, ['attached_device_mac'])?.trim() || undefined,
+      totalPackets: num(firstKey(e, ['total_packets'])),
+      bleVersion: firstKey<string>(e, ['ble_version']),
+      uptimeSeconds: num(firstKey(e, ['uptime'])),
+      // Listed but carrying no PHY rate in either direction = no live powerline link.
+      online: (tx ?? 0) > 0 || (rx ?? 0) > 0,
       id: num(firstKey(e, ['id'])),
       raw: e,
     };
@@ -122,6 +140,8 @@ export interface MasterInfo {
   region?: string; // plc_zone, e.g. NA / EU
   ipMode?: string;
   plcVersion?: string;
+  /** board revision (bomrev) */
+  hwRev?: string;
   ethStatus?: string;
   ethSpeed?: string;
   ethDuplex?: string;
@@ -163,6 +183,7 @@ export function normalizeInfo(raw: any): MasterInfo {
     region: firstKey<string>(o, ['plc_zone', 'plczone', 'region']),
     ipMode: firstKey<string>(o, ['ip_mode', 'addressMode']),
     plcVersion: firstKey<string>(o, ['plc_version', 'plcversion']),
+    hwRev: firstKey<string>(o, ['bomrev']),
     ethStatus: firstKey<string>(o, ['estatus', 'eth_status']),
     ethSpeed: firstKey<string>(o, ['espeed', 'eth_speed']),
     ethDuplex: firstKey<string>(o, ['eduplex', 'eth_duplex']),
