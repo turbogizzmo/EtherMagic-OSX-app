@@ -107,7 +107,7 @@ export function MasterPanel({ device }: { device: Device }) {
   };
 
   const savePassword = async () => {
-    const ok = await run(() => api.setPassword(device.ip, pwDraft), 'Password set — SSH is enabled on the master; sign in again to confirm');
+    const ok = await run(() => api.setPassword(device.ip, pwDraft), 'Password changed — sign in with the new password');
     if (ok) {
       setSettingPw(false);
       setPwDraft('');
@@ -267,7 +267,7 @@ export function MasterPanel({ device }: { device: Device }) {
 
         <div className="row" style={{ marginTop: 16, gap: 8 }}>
           <button className="sm" onClick={() => { setNameDraft(info?.name || ''); setEditingName(true); }}>Rename</button>
-          <button className="sm" onClick={() => { setPwDraft(''); setSettingPw(true); }}>Shell access (SSH)</button>
+          <button className="sm" onClick={() => { setPwDraft(''); setSettingPw(true); }}>Set password</button>
           <button className="sm" onClick={() => run(() => api.locate(device.ip), 'Locate blink sent')}>Locate</button>
           <button className="sm" onClick={() => run(() => api.leds(device.ip, true), 'All endpoint LEDs on')}>LEDs on</button>
           <button className="sm" onClick={() => run(() => api.leds(device.ip, false), 'All endpoint LEDs off')}>LEDs off</button>
@@ -276,46 +276,33 @@ export function MasterPanel({ device }: { device: Device }) {
           <button className="sm danger" onClick={() => askConfirm({ title: 'Factory reset master?', body: 'Wipes all master configuration and unpairs endpoints.', warn: 'This cannot be undone and will drop the whole PLC network.', confirmWord: 'FACTORY', confirmLabel: 'Factory reset', danger: true }, () => api.factory(device.ip))}>Factory</button>
         </div>
 
-        {settingPw && (() => {
-          const sshOn = info?.hasPassword === true;
-          const sshOff = info?.hasPassword === false;
-          return (
+        {settingPw && (
           <div className="card" style={{ margin: '14px 0 0', background: 'var(--panel-2)' }}>
-            <div style={{ fontWeight: 600, marginBottom: 6 }}>Shell access (SSH)</div>
+            <div style={{ fontWeight: 600, marginBottom: 6 }}>Master admin password</div>
             <div className="muted" style={{ fontSize: 12, marginBottom: 10, lineHeight: 1.55 }}>
-              The master runs OpenWrt with an SSH server (<code>dropbear</code>) that ships <strong>disabled</strong>.
-              Its own firmware enables SSH — and turns telnet off — as soon as a login password is set. That admin
-              password <em>is</em> the SSH password, for user <code>ubnt</code> on port&nbsp;22. It's the only
-              credential for this master and can't be recovered if lost, so record it somewhere safe. Setting it signs
-              you out so you can confirm the new password.
+              This is the master's admin credential — the password the dashboard signs in with. Record it somewhere
+              safe: it's the only credential for this master and can't be recovered if lost. Setting it signs you out
+              so you can confirm the new password.
             </div>
 
-            {sshOn && (
-              <div className="note ok" style={{ marginBottom: 10 }}>
-                A login password is set, so SSH should be reachable. Connect with:
-                <div style={{ marginTop: 6 }}><code>ssh ubnt@{device.ip}</code></div>
-              </div>
-            )}
-            {sshOff && (
-              <div className="note warn" style={{ marginBottom: 10 }}>
-                This master is still on its default password, so SSH isn't enabled yet. Set a password below to turn it on.
-              </div>
-            )}
+            <div className="note warn" style={{ marginBottom: 10 }}>
+              No network shell. The master's SSH server (<code>dropbear</code>) ships disabled and the firmware rewrites
+              its config back to disabled on <em>every</em> boot; the telnet server isn't included in the image; and the
+              control protocol has no command to enable either. Setting a password does <strong>not</strong> open SSH —
+              reaching a shell needs a serial/UART console on the board.
+            </div>
 
             <div className="row" style={{ gap: 8 }}>
               <input
-                type="text" value={pwDraft} placeholder={sshOn ? 'New password (rotates SSH login)' : 'New login / SSH password'}
+                type="text" value={pwDraft} placeholder="New password"
                 onChange={(e) => setPwDraft(e.target.value)} style={{ flex: 1 }} autoFocus
                 onKeyDown={(e) => { if (e.key === 'Enter' && pwDraft) savePassword(); }}
               />
-              <button className="primary" disabled={!pwDraft} onClick={savePassword}>
-                {sshOff ? 'Set password & enable SSH' : 'Set password'}
-              </button>
+              <button className="primary" disabled={!pwDraft} onClick={savePassword}>Set password</button>
               <button className="ghost" onClick={() => setSettingPw(false)}>Cancel</button>
             </div>
           </div>
-          );
-        })()}
+        )}
 
         {err && <div className="warnbox" style={{ marginTop: 12 }}>{err}</div>}
       </div>
