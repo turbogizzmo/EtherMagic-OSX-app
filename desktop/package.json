@@ -2,6 +2,7 @@
   "name": "ethermagic-desktop",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "description": "EtherMagic Dashboard packaged as a macOS menu-bar app",
   "author": "turbogizzmo <9514603+turbogizzmo@users.noreply.github.com>",
   "main": "main.js",

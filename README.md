@@ -230,4 +230,5 @@ tests against the simulator but have not yet been exercised on a device.
 
 ## License
 
-No license has been chosen yet, so the default applies: all rights reserved.
+[MIT](LICENSE). The vendor firmware images you supply are not covered by it and
+remain under their owner's terms.

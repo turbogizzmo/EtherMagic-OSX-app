@@ -2,6 +2,7 @@
   "name": "ethermagic-dashboard",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "description": "Modern web dashboard to monitor, control and support redeployed Ubiquiti EtherMagic / UniFi PLC devices",
   "workspaces": [
     "server",
