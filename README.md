@@ -1,19 +1,54 @@
-# EtherMagic Dashboard
+# EtherMagic for macOS
 
-A modern, self-hosted web app to **monitor, control and support** redeployed
-Ubiquiti EtherMagic / UniFi PLC devices (the powerline "switch" masters and
-their endpoints), built fresh to replace the discontinued 2017 Android app.
+[![CI](https://github.com/turbogizzmo/EtherMagic-OSX-app/actions/workflows/ci.yml/badge.svg)](https://github.com/turbogizzmo/EtherMagic-OSX-app/actions/workflows/ci.yml)
+
+A macOS menu-bar app and self-hosted web dashboard to **monitor, control and
+support** redeployed Ubiquiti EtherMagic / UniFi PLC devices (the powerline
+"switch" masters and their endpoints), built fresh to replace the discontinued
+2017 Android app.
+
+It comes in two forms that share one codebase:
+
+- **Menu-bar app** (`desktop/`): a native `EtherMagic.app` that runs the
+  dashboard on this Mac and opens it in a window. See
+  [desktop/README.md](desktop/README.md) to build and install it.
+- **Standalone server** (`server/` + `web/`): the same dashboard run with
+  Node.js on macOS or Linux and opened in a browser. Covered below.
 
 It speaks the devices' real protocol, reverse-engineered from the decompiled
 legacy app:
 
-- **Discovery** — Ubiquiti UDP TLV beacons on port 10001 (`PLCPOE` /
+- **Discovery**: Ubiquiti UDP TLV beacons on port 10001 (`PLCPOE` /
   `ETHERMAGIC-SWITCH`).
-- **Control** — one JSON command line → one JSON response line over TLS on the
-  master's port 443 (self-signed cert, trust-all), legacy plaintext on 8080.
-- **Support** — the master pulls signed firmware images from a URL, so this app
+- **Control**: one JSON command line → one JSON response line over TLS on the
+  master's port 443 (self-signed certificate, pinned on first contact), legacy
+  plaintext on 8080.
+- **Support**: the master pulls signed firmware images from a URL, so this app
   serves the images straight from your local `firmware-archive/` and hands the
   device the link + md5.
+
+This is an independent project. It is not affiliated with or endorsed by
+Ubiquiti, and it ships no vendor firmware; you supply your own archive of
+images.
+
+## Install the macOS app
+
+There are no prebuilt downloads yet, so build it on the Mac that will run it
+(Node.js 20.11+ and Xcode's command-line tools):
+
+```bash
+git clone https://github.com/turbogizzmo/EtherMagic-OSX-app.git
+cd EtherMagic-OSX-app
+npm install
+cd desktop
+npm install
+npm run dist
+npm run install-app
+```
+
+Launch **EtherMagic** from Applications and allow the "find devices on your
+local network" prompt at the first start. Signing, the firmware bundle and the
+other options are described in [desktop/README.md](desktop/README.md).
 
 ## What it does
 
@@ -25,8 +60,11 @@ legacy app:
 
 ## Requirements
 
-- Node.js 20+ (built on 26)
-- The sibling `../firmware-archive/` folder (auto-detected; override with `FIRMWARE_DIR`)
+- Node.js 20.11+ (built on 26)
+- For firmware flashing only: a `firmware-archive/` folder next to the repo
+  holding the vendor images and a `manifest.json` (auto-detected; override with
+  `FIRMWARE_DIR`). It is not part of this repository. Everything else works
+  without it.
 
 ## Run against real hardware
 
@@ -159,17 +197,37 @@ is stopped.
   resets behind `FACTORY`. A failed powerline flash can brick an endpoint.
 - The endpoint PIB sets radio-emission parameters — the NA/EU choice must match
   where the units operate (regulatory compliance).
-- The control channel trusts any TLS cert (the devices ship self-signed), so run
-  this on a trusted LAN segment.
+- The masters' certificate cannot be validated the normal way, so the first
+  connection to each master trusts whatever certificate it presents. Make that
+  first connection on a trusted LAN segment.
 
 ## Layout
 
 ```
+desktop/  Electron menu-bar app: packaging, signing and install scripts
+  main.js           starts the server in-process and opens the dashboard window
+  after-pack.cjs    gives the app its own Mach-O UUID, then signs it
 server/   Node + Fastify API, UDP discovery, TLS control client, firmware host
   src/protocol.ts   wire protocol (mirrors the decompiled Packet.java)
-  src/control.ts    TLS command client
+  src/control.ts    TLS command client (native TLS, or the system openssl)
+  src/pins.ts       certificate pinning
   src/discovery.ts  UDP beacon discovery
   src/firmware.ts   archive catalog + LAN addressing
+  src/fwhost.ts     firmware-only LAN listener
   src/sim/          virtual device for hardware-free testing
 web/      React + Vite dashboard UI
+tools/    optional root helper for direct powerline chip readings
 ```
+
+`server/src/sim/sim-key.pem` is a throwaway key for the simulator's self-signed
+certificate. It protects nothing and is committed on purpose.
+
+## Status
+
+Used against real hardware on master firmware 1.22. A real firmware flash from
+the menu-bar app and the "trust the new certificate" prompt are covered by
+tests against the simulator but have not yet been exercised on a device.
+
+## License
+
+No license has been chosen yet, so the default applies: all rights reserved.
