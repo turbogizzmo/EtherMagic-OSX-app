@@ -178,7 +178,7 @@ async function req<T>(method: string, url: string, body?: unknown): Promise<T> {
   const json = text ? JSON.parse(text) : {};
   // The server wants the dashboard access key (we're not on the host machine).
   if (res.status === 401 && json.code === 'dashboard-key') window.dispatchEvent(new Event(KEY_REQUIRED));
-  if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
+  if (!res.ok) throw Object.assign(new Error(json.error || `HTTP ${res.status}`), { code: json.code as string | undefined });
   return json as T;
 }
 
@@ -188,7 +188,9 @@ export const api = {
   devices: () => req<Device[]>('GET', '/api/devices'),
   probe: () => req('POST', '/api/discover/probe'),
   addManual: (ip: string) => req('POST', '/api/discover/manual', { ip }),
-  auth: (ip: string, password: string) => req('POST', `/api/masters/${ip}/auth`, { password }),
+  /** trustNewCertificate: the user accepted that this master now presents a different TLS certificate */
+  auth: (ip: string, password: string, trustNewCertificate = false) =>
+    req('POST', `/api/masters/${ip}/auth`, { password, ...(trustNewCertificate ? { trustNewCertificate: true } : {}) }),
   setup: (ip: string, password: string) => req('POST', `/api/masters/${ip}/setup`, { password }),
   logout: (ip: string) => req('POST', `/api/masters/${ip}/logout`),
   info: (ip: string) => req<{ info: MasterInfo; raw: unknown; network?: InferredNetwork | null; condition?: Condition }>('GET', `/api/masters/${ip}/info`),

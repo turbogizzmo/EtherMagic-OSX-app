@@ -40,10 +40,12 @@ Open http://localhost:4000. Masters on the same LAN appear automatically; for on
 on another subnet, add it by IP. The host running this must be able to reach the
 masters on UDP/10001 and TCP/443.
 
-By default the server listens on **localhost only**. To flash firmware (the masters
-must be able to pull images from this host's `/fw` server) or to open the dashboard
-from another device, start it with `HOST=0.0.0.0 npm start`. It auto-detects the
-host LAN IP for firmware links; override with `HOST_LAN_IP`.
+By default the server listens on **localhost only**. To open the dashboard from
+another device, start it with `HOST=0.0.0.0 npm start`. Firmware flashing works
+either way: the masters pull images from this host, so when the dashboard is on
+localhost a separate listener that serves only the firmware files is opened on
+the LAN the first time you flash. The firmware link uses this host's address on
+the master's own subnet; override with `HOST_LAN_IP`.
 
 ### Dev mode (hot reload)
 
@@ -84,12 +86,12 @@ the real dashboard is up.
 | Env | Default | Purpose |
 |---|---|---|
 | `PORT` | `4000` | API + UI + firmware host port |
-| `HOST` | `127.0.0.1` | listen address; `0.0.0.0` for LAN access and firmware flashing |
 | `DASHBOARD_TOKEN` | generated | access key other devices must enter (see Security) |
 | `ALLOWED_HOSTS` | — | extra hostnames (comma-separated) the dashboard may be reached by |
-| `HOST` | `127.0.0.1` | bind address. Localhost by default so the dashboard isn't exposed on the LAN. Set `0.0.0.0` to open it from other devices **or to flash firmware** (the master must reach this host's `/fw`) |
+| `HOST` | `127.0.0.1` | bind address. Localhost by default so the dashboard isn't exposed on the LAN. Set `0.0.0.0` to open it from other devices |
 | `FIRMWARE_DIR` | auto | path to `firmware-archive` |
-| `HOST_LAN_IP` | auto | IP the masters use to pull firmware |
+| `HOST_LAN_IP` | auto | IP the masters use to pull firmware (default: this host's address on the master's subnet) |
+| `FW_PORT` | random | port of the firmware-only LAN listener used when bound to localhost |
 | `CONTROL_PORT` | `443` | master control port (set `8443` for the sim) |
 | `CONTROL_TLS` | `1` | set `0` for the legacy plaintext (:8080) path |
 | `HISTORY` | `1` | set `0` to stop the background link-history sampler |
@@ -98,8 +100,10 @@ the real dashboard is up.
 | `HISTORY_DIR` | `server/data` | where history and events are stored |
 | `DISCOVERY` | `1` | set `0` to skip UDP discovery (add masters by IP) |
 | `SESSIONS_FILE` | `server/.sessions.json` | where device session tokens are kept |
+| `PINS_FILE` | `server/.pins.json` | where each master's pinned TLS certificate fingerprint is kept |
+| `DASHBOARD_KEY_FILE` | `server/.dashboard-key` | where the generated access key is kept |
 
-> **Firmware flashing & the bind address:** the master pulls firmware images from this host over HTTP, so the server must be reachable from the master's network. With the default localhost bind, firmware routes are refused with a clear message; start with `HOST=0.0.0.0 npm start` when you need to flash.
+> **Firmware flashing & the bind address:** the master pulls firmware images from this host over HTTP. With `HOST=0.0.0.0` it uses the dashboard's own `/fw/` route. With the default localhost bind, a second listener is opened on the LAN at the first flash request; it answers only `GET` for the exact image files in the archive and stays up until the server stops.
 
 ## Direct powerline chip readings (optional)
 
@@ -144,6 +148,10 @@ is stopped.
 - `/fw/` is deliberately open so masters can pull firmware; it serves only the
   public vendor images in the archive.
 - Device session tokens are stored in `server/.sessions.json` (owner-readable only).
+- The masters use a self-signed TLS certificate and only obfuscate the password
+  inside the session, so the certificate is pinned on first contact. If a master
+  later presents a different one, nothing is sent and sign-in asks whether to
+  trust the new certificate (expected only after replacing or re-flashing a unit).
 
 ## Safety notes
 

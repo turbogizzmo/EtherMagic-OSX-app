@@ -1,8 +1,16 @@
 /**
- * UDP discovery service. Broadcasts the Ubiquiti v1 probe to port 10001 and
- * keeps a live table of beacons heard back. Mirrors DiscoveryPacket.
+ * UDP discovery service. Listens on port 10001 for the masters' beacons (they
+ * broadcast one every ~10s unprompted) and probes with the Ubiquiti v1 probe by
+ * broadcast and multicast. Keeps a live table of what was heard. Mirrors
+ * DiscoveryPacket.
+ *
+ * A unicast sweep of each local subnet is also available for masters that
+ * ignore broadcast probes. It costs one packet (and usually one ARP request)
+ * per address, so it runs once at startup and when the user asks for a probe,
+ * never on the periodic timer.
  */
 import dgram from 'node:dgram';
+import os from 'node:os';
 import { EventEmitter } from 'node:events';
 import {
   DISCOVERY_PORT,
@@ -15,6 +23,52 @@ import {
 
 /** A device is marked offline (but kept in the table) if unheard for this long. */
 const STALE_MS = 30_000;
+
+/** Largest subnet we will unicast-sweep, to avoid flooding big LANs. */
+const MAX_SWEEP_HOSTS = 1024;
+
+function ipToInt(ip: string): number | null {
+  const p = ip.split('.');
+  if (p.length !== 4) return null;
+  let n = 0;
+  for (const part of p) {
+    const b = Number(part);
+    if (!Number.isInteger(b) || b < 0 || b > 255) return null;
+    n = (n << 8) | b;
+  }
+  return n >>> 0;
+}
+function intToIp(n: number): string {
+  return [(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join('.');
+}
+
+/**
+ * Every unicast IPv4 host address on each local subnet this machine is on
+ * (excluding our own address, the network and the broadcast address). Subnets
+ * larger than MAX_SWEEP_HOSTS are skipped.
+ */
+function localUnicastPeers(): string[] {
+  const peers: string[] = [];
+  const seen = new Set<string>();
+  for (const addrs of Object.values(os.networkInterfaces())) {
+    for (const a of addrs ?? []) {
+      if (a.family !== 'IPv4' || a.internal) continue;
+      const ipN = ipToInt(a.address);
+      const maskN = a.netmask ? ipToInt(a.netmask) : null;
+      if (ipN === null || maskN === null || maskN === 0) continue;
+      const network = (ipN & maskN) >>> 0;
+      const broadcast = (network | (~maskN >>> 0)) >>> 0;
+      const count = broadcast - network - 1;
+      if (count <= 0 || count > MAX_SWEEP_HOSTS) continue;
+      for (let h = network + 1; h < broadcast; h++) {
+        if (h === ipN) continue;
+        const ip = intToIp(h >>> 0);
+        if (!seen.has(ip)) { seen.add(ip); peers.push(ip); }
+      }
+    }
+  }
+  return peers;
+}
 
 export class DiscoveryService extends EventEmitter {
   private socket?: dgram.Socket;
@@ -56,20 +110,22 @@ export class DiscoveryService extends EventEmitter {
       } catch (e) {
         this.emit('error', e);
       }
-      this.probe();
+      this.probe(true);
       this.probeTimer = setInterval(() => this.probe(), probeIntervalMs);
     });
 
     this.reapTimer = setInterval(() => this.reap(), 5000);
   }
 
-  probe(): void {
+  /** @param sweep also send a directed probe to every address on the local subnets */
+  probe(sweep = false): void {
     if (!this.socket) return;
     const send = (addr: string) => {
       this.socket!.send(DISCOVERY_PROBE, 0, DISCOVERY_PROBE.length, DISCOVERY_PORT, addr, () => {});
     };
     send(DISCOVERY_BROADCAST);
     send(DISCOVERY_MULTICAST);
+    if (sweep) for (const ip of localUnicastPeers()) send(ip);
   }
 
   private reap(): void {

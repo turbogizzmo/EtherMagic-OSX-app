@@ -1,0 +1,8 @@
+node_modules/
+app/
+dist/
+assets/icon.iconset/
+assets/icon.icns
+assets/icon.png
+assets/trayTemplate.png
+assets/trayTemplate@2x.png

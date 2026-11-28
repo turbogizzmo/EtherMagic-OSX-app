@@ -12,3 +12,6 @@ server/.dashboard-key
 
 # recorded link history and events
 server/data/
+
+# pinned master TLS certificates
+server/.pins.json

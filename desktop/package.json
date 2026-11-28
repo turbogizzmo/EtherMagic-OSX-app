@@ -1,0 +1,42 @@
+{
+  "name": "ethermagic-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "EtherMagic Dashboard packaged as a macOS menu-bar app",
+  "author": "turbogizzmo <9514603+turbogizzmo@users.noreply.github.com>",
+  "main": "main.js",
+  "scripts": {
+    "icons": "node make-icon.mjs",
+    "build": "node build.mjs",
+    "build:full": "node build.mjs --with-firmware",
+    "dev": "npm run build && electron .",
+    "dist": "node dist.mjs",
+    "dist:full": "node dist.mjs --with-firmware",
+    "sign": "node sign.mjs",
+    "install-app": "node install.mjs",
+    "test": "node --test test/*.test.cjs"
+  },
+  "devDependencies": {
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8",
+    "esbuild": "^0.24.0"
+  },
+  "build": {
+    "appId": "net.turbogizzmo.ethermagic.menubar",
+    "productName": "EtherMagic",
+    "files": ["main.js", "assets/**", "package.json"],
+    "extraResources": [{ "from": "app", "to": "app" }],
+    "directories": { "output": "dist" },
+    "afterPack": "./after-pack.cjs",
+    "mac": {
+      "category": "public.app-category.utilities",
+      "icon": "assets/icon.icns",
+      "identity": null,
+      "target": ["dir", "dmg"],
+      "extendInfo": {
+        "NSLocalNetworkUsageDescription": "EtherMagic discovers and controls your powerline (PLC) master and endpoints on the local network.",
+        "NSBonjourServices": ["_ethermagic._udp"]
+      }
+    }
+  }
+}

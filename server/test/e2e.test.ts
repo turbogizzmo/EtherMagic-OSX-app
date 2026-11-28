@@ -144,8 +144,11 @@ test('LEDs apply to every endpoint; rename and guarded actions behave', async ()
   assert.equal((await call('POST', `/api/masters/${IP}/name`, { name: 'Renamed' })).status, 200);
   assert.equal((await info()).name, 'Renamed');
   assert.equal((await call('POST', `/api/masters/${IP}/factory`, {})).status, 400);
-  // bound to localhost, so the master could not pull firmware
-  assert.equal((await call('POST', `/api/masters/${IP}/fwupgrade`, { confirm: 'UPGRADE' })).status, 409);
+  // Bound to localhost: flashing still goes ahead, with images served from the
+  // files-only LAN listener (404 only when no firmware archive is present).
+  assert.equal((await call('POST', `/api/masters/${IP}/fwupgrade`, {})).status, 400);
+  const flash = await call('POST', `/api/masters/${IP}/fwupgrade`, { confirm: 'UPGRADE' });
+  assert.ok([200, 404].includes(flash.status), `unexpected status ${flash.status}`);
 });
 
 test('dashboard access key login', async () => {

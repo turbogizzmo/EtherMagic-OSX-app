@@ -19,7 +19,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
-const KEY_FILE = path.join(import.meta.dirname, '..', '.dashboard-key');
+// DASHBOARD_KEY_FILE lets a packaged build keep the key in its data folder: the
+// default sits beside the code, which inside a signed .app would break its seal.
+const KEY_FILE = process.env.DASHBOARD_KEY_FILE ?? path.join(import.meta.dirname, '..', '.dashboard-key');
 const COOKIE = 'em_dash';
 
 export interface RequestLike {
@@ -90,7 +92,7 @@ function originAllowed(origin: string): boolean {
 
 let key: string | null = null;
 
-/** The dashboard access key: DASHBOARD_TOKEN, else a generated one kept in server/.dashboard-key. */
+/** The dashboard access key: DASHBOARD_TOKEN, else a generated one kept in DASHBOARD_KEY_FILE (default server/.dashboard-key). */
 export function accessKey(): string {
   if (key) return key;
   if (process.env.DASHBOARD_TOKEN) return (key = process.env.DASHBOARD_TOKEN);

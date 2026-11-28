@@ -8,8 +8,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import net from 'node:net';
 import { DiscoveryService } from './discovery.js';
-import { sendCommand, authenticate, commandFailure, deviceRejected, type SendOptions } from './control.js';
-import { loadCatalog, lanAddress } from './firmware.js';
+import { sendCommand, authenticate, commandFailure, deviceRejected, forgetCertificate, type SendOptions } from './control.js';
+import { loadCatalog, lanAddress, lanAddressFor } from './firmware.js';
+import { FirmwareHost } from './fwhost.js';
 import {
   setToken,
   getToken,
@@ -27,8 +28,9 @@ import { LabelStore } from './labels.js';
 
 const PORT = Number(process.env.PORT ?? 4000);
 // Bind to localhost by default so the dashboard isn't exposed on the LAN.
-// Set HOST=0.0.0.0 to reach it from other devices OR to flash firmware (the
-// master must be able to pull images from this host's /fw server).
+// Set HOST=0.0.0.0 to reach it from other devices. Flashing firmware works
+// either way: when bound to localhost, a files-only listener is opened on the
+// LAN for the masters to pull images from (see fwhost.ts).
 const HOST = process.env.HOST ?? '127.0.0.1';
 const boundToLocalhost = HOST === '127.0.0.1' || HOST === 'localhost' || HOST === '::1';
 
@@ -86,7 +88,8 @@ if (fs.existsSync(catalog.dir)) {
 }
 
 // --- serve the built web app in production ---------------------------------
-const webDist = path.resolve(import.meta.dirname, '../../web/dist');
+// WEB_DIST lets a packaged build (e.g. the Mac app) point at its bundled copy.
+const webDist = process.env.WEB_DIST ?? path.resolve(import.meta.dirname, '../../web/dist');
 if (fs.existsSync(webDist)) {
   app.register(fastifyStatic, { root: webDist, prefix: '/', decorateReply: true });
   app.setNotFoundHandler((req, reply) => {
@@ -127,7 +130,7 @@ app.get('/api/devices', async () => {
 });
 
 app.post('/api/discover/probe', async () => {
-  discovery.probe();
+  discovery.probe(true);
   return { ok: true };
 });
 
@@ -139,12 +142,19 @@ app.post<{ Body: { ip: string } }>('/api/discover/manual', async (req, reply) =>
 });
 
 // --- auth ------------------------------------------------------------------
-app.post<{ Params: { ip: string }; Body: { password: string } }>(
+const CERT_CHANGED =
+  "This master's TLS certificate is different from the one seen before. That is expected if the unit was replaced " +
+  'or re-flashed; otherwise something else may be answering at its address. Your password was not sent.';
+
+app.post<{ Params: { ip: string }; Body: { password: string; trustNewCertificate?: boolean } }>(
   '/api/masters/:ip/auth',
   async (req, reply) => {
     const { ip } = req.params;
     if (typeof req.body?.password !== 'string') return reply.code(400).send({ ok: false, error: 'password required' });
-    const { token, unreachable } = await authenticate(ip, req.body.password, controlOpts());
+    // The user explicitly accepted a changed certificate: pin whatever is presented now.
+    if (req.body.trustNewCertificate === true) forgetCertificate(ip, controlOpts());
+    const { token, unreachable, certChanged } = await authenticate(ip, req.body.password, controlOpts());
+    if (certChanged) return reply.code(409).send({ ok: false, code: 'cert-changed', error: CERT_CHANGED });
     if (unreachable) return reply.code(502).send({ ok: false, error: `could not reach the master: ${unreachable}` });
     if (!token) return reply.code(401).send({ ok: false, error: 'wrong password' });
     setToken(ip, token);
@@ -299,17 +309,6 @@ function guard(req: any, reply: any): boolean {
   return true;
 }
 
-/** Firmware flashing needs the master to reach our /fw server over the LAN. */
-function firmwareBlocked(reply: any): boolean {
-  if (boundToLocalhost) {
-    reply.code(409).send({
-      error: 'Server is bound to localhost, so the master cannot reach the firmware images. Restart with HOST=0.0.0.0 to flash firmware.',
-    });
-    return true;
-  }
-  return false;
-}
-
 app.post<{ Params: { ip: string }; Body: { name: string } }>(
   '/api/masters/:ip/name',
   async (req, reply) => {
@@ -437,10 +436,17 @@ app.get('/api/firmware', async () => {
   };
 });
 
-function imageUrl(product: string): { url: string; md5: string } | null {
+// When the dashboard is bound to localhost the masters cannot reach its /fw/
+// route, so images are served from a files-only LAN listener instead, started
+// on the first upgrade request.
+const fwHost = new FirmwareHost(() => new Map(catalog.images.filter((i) => i.exists).map((i) => [i.urlPath, i.localPath])));
+
+/** URL a given master can pull the latest image of a product from. */
+async function imageUrl(product: string, masterIp: string): Promise<{ url: string; md5: string } | null> {
   const img = catalog.latest[product];
   if (!img || !img.exists) return null;
-  return { url: `http://${lanAddress()}:${PORT}${img.urlPath}`, md5: img.md5 };
+  const port = boundToLocalhost ? await fwHost.ensure() : PORT;
+  return { url: `http://${lanAddressFor(masterIp)}:${port}${img.urlPath}`, md5: img.md5 };
 }
 
 app.post<{ Params: { ip: string }; Body: { confirm?: string } }>(
@@ -448,8 +454,7 @@ app.post<{ Params: { ip: string }; Body: { confirm?: string } }>(
   async (req, reply) => {
     if (!guard(req, reply)) return;
     if (req.body?.confirm !== 'UPGRADE') return reply.code(400).send({ error: 'confirmation required' });
-    if (firmwareBlocked(reply)) return;
-    const img = imageUrl('ethermagic-switch-kernel');
+    const img = await imageUrl('ethermagic-switch-kernel', req.params.ip);
     if (!img) return reply.code(404).send({ error: 'switch firmware image not available in archive' });
     return exec(reply, req.params.ip, 'mstrfwupgrade', { imgLink: img.url, md5sum: img.md5 });
   },
@@ -460,8 +465,7 @@ app.post<{ Params: { ip: string }; Body: { confirm?: string } }>(
   async (req, reply) => {
     if (!guard(req, reply)) return;
     if (req.body?.confirm !== 'UPGRADE') return reply.code(400).send({ error: 'confirmation required' });
-    if (firmwareBlocked(reply)) return;
-    const img = imageUrl('ethermagic-switch-ble');
+    const img = await imageUrl('ethermagic-switch-ble', req.params.ip);
     if (!img) return reply.code(404).send({ error: 'switch BLE firmware not available in archive' });
     return exec(reply, req.params.ip, 'mstrbtupgrade', { imgLink: img.url, md5sum: img.md5 });
   },
@@ -472,9 +476,8 @@ app.post<{ Params: { ip: string }; Body: { region: 'na' | 'eu'; confirm?: string
   async (req, reply) => {
     if (!guard(req, reply)) return;
     if (req.body?.confirm !== 'UPGRADE') return reply.code(400).send({ error: 'confirmation required' });
-    if (firmwareBlocked(reply)) return;
-    const nvm = imageUrl('ethermagic-endpoint-plc-fw');
-    const pib = imageUrl(req.body.region === 'eu' ? 'ethermagic-endpoint-plc-eu-pib' : 'ethermagic-endpoint-plc-na-pib');
+    const nvm = await imageUrl('ethermagic-endpoint-plc-fw', req.params.ip);
+    const pib = await imageUrl(req.body.region === 'eu' ? 'ethermagic-endpoint-plc-eu-pib' : 'ethermagic-endpoint-plc-na-pib', req.params.ip);
     if (!nvm || !pib) return reply.code(404).send({ error: 'endpoint firmware/PIB not available in archive' });
     const ver = catalog.latest['ethermagic-endpoint-plc-fw']?.version;
     return exec(reply, req.params.ip, 'slvfwupgradeall', { plcVersion: ver, plcLink: nvm.url, pibLink: pib.url });
@@ -486,9 +489,8 @@ app.post<{ Params: { ip: string; mac: string }; Body: { region: 'na' | 'eu'; con
   async (req, reply) => {
     if (!guard(req, reply)) return;
     if (req.body?.confirm !== 'UPGRADE') return reply.code(400).send({ error: 'confirmation required' });
-    if (firmwareBlocked(reply)) return;
-    const nvm = imageUrl('ethermagic-endpoint-plc-fw');
-    const pib = imageUrl(req.body.region === 'eu' ? 'ethermagic-endpoint-plc-eu-pib' : 'ethermagic-endpoint-plc-na-pib');
+    const nvm = await imageUrl('ethermagic-endpoint-plc-fw', req.params.ip);
+    const pib = await imageUrl(req.body.region === 'eu' ? 'ethermagic-endpoint-plc-eu-pib' : 'ethermagic-endpoint-plc-na-pib', req.params.ip);
     if (!nvm || !pib) return reply.code(404).send({ error: 'endpoint firmware/PIB not available in archive' });
     return exec(reply, req.params.ip, 'slvfwupgrade', { slvmac: req.params.mac, plcLink: nvm.url, pibLink: pib.url });
   },
@@ -542,13 +544,19 @@ async function start() {
   await app.listen({ port: PORT, host: HOST });
   app.log.info(`EtherMagic Dashboard on http://localhost:${PORT} (bound to ${HOST})  (firmware archive: ${catalog.dir})`);
   if (boundToLocalhost) {
-    app.log.info('Bound to localhost — not reachable from other devices. Set HOST=0.0.0.0 for LAN access or to flash firmware.');
+    app.log.info('Bound to localhost — not reachable from other devices. Set HOST=0.0.0.0 for LAN access.');
   } else {
     app.log.info(`Reachable from the LAN. Other devices must enter this access key to use the dashboard: ${accessKey()}`);
   }
 }
 
-start().catch((e) => {
+/**
+ * Resolves once the server is listening. A host that embeds this module (the
+ * desktop app sets EM_EMBEDDED=1) awaits it and reports a failure itself;
+ * standalone, a failed start ends the process.
+ */
+export const ready = start();
+ready.catch((e) => {
   app.log.error(e);
-  process.exit(1);
+  if (process.env.EM_EMBEDDED !== '1') process.exit(1);
 });

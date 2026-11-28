@@ -96,7 +96,15 @@ export function MasterPanel({ device }: { device: Device }) {
   const login = async () => {
     setLoading(true);
     try {
-      await api.auth(device.ip, password);
+      try {
+        await api.auth(device.ip, password);
+      } catch (e) {
+        // The master's certificate differs from the pinned one: nothing was sent.
+        // Only carry on if the user knowingly accepts the new certificate.
+        if ((e as { code?: string }).code !== 'cert-changed') throw e;
+        if (!window.confirm(`${(e as Error).message}\n\nTrust the new certificate and sign in?`)) throw e;
+        await api.auth(device.ip, password, true);
+      }
       setAuthed(true);
       setPassword('');
     } catch (e) {

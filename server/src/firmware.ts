@@ -104,3 +104,22 @@ export function lanAddress(): string {
   }
   return '127.0.0.1';
 }
+
+const ipInt = (ip: string) => ip.split('.').reduce((a, b) => (a << 8) + Number(b), 0) >>> 0;
+
+/**
+ * This host's address as a given device can reach it: the interface on the
+ * device's own subnet. A Mac often has several (VPN, a second adapter), and the
+ * first one listed is not necessarily the one the master can route to.
+ */
+export function lanAddressFor(deviceIp: string): string {
+  if (process.env.HOST_LAN_IP) return process.env.HOST_LAN_IP;
+  for (const list of Object.values(os.networkInterfaces())) {
+    for (const ni of list ?? []) {
+      if (ni.family !== 'IPv4' || ni.internal) continue;
+      const mask = ipInt(ni.netmask);
+      if ((ipInt(ni.address) & mask) === (ipInt(deviceIp) & mask)) return ni.address;
+    }
+  }
+  return lanAddress();
+}
