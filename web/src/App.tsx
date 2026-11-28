@@ -52,7 +52,7 @@ function KeyGate({ children }: { children: React.ReactNode }) {
           <input
             type="password" value={key} placeholder="Access key" autoFocus style={{ flex: 1 }}
             onChange={(e) => setKey(e.target.value)}
-            onKeyDown={(e) => { if (e.key === 'Enter' && key) submit(); }}
+            onKeyDown={(e) => { if (e.key === 'Enter' && key && !(e.nativeEvent.isComposing || e.keyCode === 229)) submit(); }}
           />
           <button className="primary" disabled={busy || !key} onClick={submit}>{busy ? 'Checking…' : 'Unlock'}</button>
         </div>
