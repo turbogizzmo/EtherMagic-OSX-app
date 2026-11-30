@@ -158,7 +158,7 @@ export function MasterPanel({ device }: { device: Device }) {
             type={isSetup ? 'text' : 'password'} value={password}
             placeholder={isSetup ? 'New admin password' : 'Password'}
             onChange={(e) => setPassword(e.target.value)}
-            onKeyDown={(e) => { if (e.key === 'Enter' && password) (isSetup ? doSetup() : login()); }}
+            onKeyDown={(e) => { if (e.key === 'Enter' && password && !(e.nativeEvent.isComposing || e.keyCode === 229)) (isSetup ? doSetup() : login()); }}
             style={{ flex: 1 }} autoFocus
           />
           <button className="primary" disabled={loading || !password} onClick={isSetup ? doSetup : login}>
@@ -304,7 +304,7 @@ export function MasterPanel({ device }: { device: Device }) {
               <input
                 type="text" value={pwDraft} placeholder="New password"
                 onChange={(e) => setPwDraft(e.target.value)} style={{ flex: 1 }} autoFocus
-                onKeyDown={(e) => { if (e.key === 'Enter' && pwDraft) savePassword(); }}
+                onKeyDown={(e) => { if (e.key === 'Enter' && pwDraft && !(e.nativeEvent.isComposing || e.keyCode === 229)) savePassword(); }}
               />
               <button className="primary" disabled={!pwDraft} onClick={savePassword}>Set password</button>
               <button className="ghost" onClick={() => setSettingPw(false)}>Cancel</button>
